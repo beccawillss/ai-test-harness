@@ -872,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
                 ProspectiveStore(admission.root / "observations"),
                 credential,
                 httpx.HTTPTransport(retries=0),
-                frozen_bundle=args.frozen if request.selection.requires_human else None,
+                frozen_bundle=args.frozen,
             )
             if any(attempt.error for attempt in result.attempts):
                 return 2

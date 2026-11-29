@@ -628,7 +628,7 @@ def test_help_and_live_gates_do_not_acquire_credentials(tmp_path, recipe, monkey
     )
 
 
-def one_request(tmp_path):
+def one_request(tmp_path, *, freeze=True):
     d = definition(tmp_path / "synthetic")
     a = live.Admission.initialize(
         tmp_path / "artifacts", manifest(dataset_hash=d.validation.full_case_hash)
@@ -664,6 +664,16 @@ def one_request(tmp_path):
     request = next(
         r for r in preparation.bundle.requests if not r.selection.requires_human
     )
+    loader = lambda _: (source, d.dataset.cases, digest)
+    frozen = None
+    if freeze:
+        export, frozen = tmp_path / "human-export", tmp_path / "human-frozen"
+        export_bundle(
+            pack.human_manifest(d, c, preparation, loader),
+            export,
+            annotator_id="SYNTHETIC-only",
+        )
+        freeze_bundle(export, authored_draft(export), frozen)
     return (
         a,
         d,
@@ -672,8 +682,84 @@ def one_request(tmp_path):
         preparation,
         store,
         request,
-        lambda _: (source, d.dataset.cases, digest),
+        loader,
+        frozen,
     )
+
+
+def test_primary_library_requires_complete_human_freeze_before_admission(tmp_path):
+    a, d, c, source, preparation, store, unprotected, loader, _ = one_request(
+        tmp_path, freeze=False
+    )
+    protected = next(
+        r for r in preparation.bundle.requests if r.selection.requires_human
+    )
+    credentials, calls = [], []
+
+    def judge(request, receipt):
+        return live.judge_study(
+            a,
+            readiness(a.manifest, "primary_judge"),
+            d,
+            c,
+            preparation,
+            request.request_id,
+            loader,
+            store,
+            lambda: credentials.append(True) or "offline-placeholder",
+            httpx.MockTransport(
+                lambda request: calls.append(request) or judge_response()
+            ),
+            frozen_bundle=receipt,
+        )
+
+    before = a.inspect()
+    for missing in (None, tmp_path / "missing-freeze"):
+        for request in (unprotected, protected):
+            with pytest.raises((ValueError, OSError)):
+                judge(request, missing)
+        assert a.inspect() == before and credentials == [] and calls == []
+
+    export, frozen = tmp_path / "human-export", tmp_path / "human-frozen"
+    export_bundle(
+        pack.human_manifest(d, c, preparation, loader),
+        export,
+        annotator_id="SYNTHETIC-only",
+    )
+    draft = authored_draft(export)
+    partial_draft = tmp_path / "partial-draft.jsonl"
+    partial_draft.write_text(draft.read_text().splitlines()[0] + "\n")
+    partial = tmp_path / "partial-frozen"
+    freeze_bundle(export, partial_draft, partial, partial=True)
+    foreign = pack.prepare_primary(
+        d,
+        c,
+        source,
+        database_locator="synthetic.sqlite",
+        document_hash=loader(None)[2],
+        plan_id="SYNTHETIC-other-plan",
+        review_set_id="SYNTHETIC-other-review",
+    )
+    other_export, other_frozen = tmp_path / "other-export", tmp_path / "other-frozen"
+    export_bundle(
+        pack.human_manifest(d, c, foreign, loader),
+        other_export,
+        annotator_id="SYNTHETIC-only",
+    )
+    freeze_bundle(other_export, authored_draft(other_export), other_frozen)
+    for invalid in (partial, other_frozen):
+        for request in (unprotected, protected):
+            with pytest.raises(ValueError):
+                judge(request, invalid)
+        assert a.inspect() == before and credentials == [] and calls == []
+
+    freeze_bundle(export, draft, frozen)
+    for request in (unprotected, protected):
+        result = judge(request, frozen)
+        assert result.attempts[0].verdict is Verdict.PASS
+        assert (result.freeze is not None) is request.selection.requires_human
+        assert live.verify_admitted_judgment(a, result)
+    assert len(credentials) == len(calls) == 2
 
 
 @pytest.mark.parametrize("first_score", [0.7, 0.6])
@@ -688,7 +774,7 @@ def test_three_attempt_fixed_response_stops_after_malformed_first(
     )
     from harness.core.prospective_io import PreparedBundle
 
-    a, d, c, source, _, store, request, loader = one_request(tmp_path)
+    a, d, c, source, _, store, request, loader, _ = one_request(tmp_path)
     selection = request.selection.model_copy(
         update={
             "role": "diagnostic",
@@ -780,7 +866,7 @@ def test_foreign_valid_contract_capture_rejected_before_credentials(
 ):
     from harness.core.store import SQLiteResultStore
 
-    a, d, c, _, _, store, _, _ = one_request(tmp_path)
+    a, d, c, _, _, store, _, _, _ = one_request(tmp_path)
     b = live.Admission.initialize(
         a.root / "other-operator-context",
         manifest(dataset_hash=d.validation.full_case_hash),
@@ -902,7 +988,7 @@ def test_foreign_valid_contract_capture_rejected_before_credentials(
 def test_semantic_quality_fail_is_measurement_off_anchor_is_error(
     tmp_path, score, error, stopped
 ):
-    a, d, c, source, preparation, store, request, loader = one_request(tmp_path)
+    a, d, c, source, preparation, store, request, loader, frozen = one_request(tmp_path)
     result = live.judge_study(
         a,
         readiness(a.manifest, "primary_judge"),
@@ -914,6 +1000,7 @@ def test_semantic_quality_fail_is_measurement_off_anchor_is_error(
         store,
         lambda: "offline-placeholder",
         httpx.MockTransport(lambda _: judge_response(score)),
+        frozen_bundle=frozen,
     )
     assert result.attempts[0].error == error
     assert a.inspect()["stopped"] is stopped
@@ -955,7 +1042,7 @@ def test_failed_judgment_save_has_exact_save_only_copy_no_second_call(
     from harness.core.prospective import ProspectiveJudgmentResult
     from harness.study.journal import _read
 
-    a, d, c, _, preparation, store, request, loader = one_request(tmp_path)
+    a, d, c, _, preparation, store, request, loader, frozen = one_request(tmp_path)
     calls = []
     original = store.save_result
 
@@ -975,6 +1062,7 @@ def test_failed_judgment_save_has_exact_save_only_copy_no_second_call(
             store,
             lambda: "offline-placeholder",
             httpx.MockTransport(lambda r: calls.append(r) or judge_response()),
+            frozen_bundle=frozen,
         )
     artifact = next(a.root.glob("judgment-*.json"))
     restored = live.decode(ProspectiveJudgmentResult, _read(artifact))

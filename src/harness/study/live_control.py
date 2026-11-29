@@ -1508,7 +1508,7 @@ def verify_admitted_capture(
 
 
 def verify_primary_freeze(preparation: Any, frozen_bundle: Path | None) -> None:
-    """Validate all twelve protected requests before any primary batch call."""
+    """Validate all twelve protected requests before any primary judgment."""
     from harness.core.prospective import verify_freeze
 
     if preparation.mode != "primary" or preparation.bundle is None:
@@ -1749,7 +1749,12 @@ def judge_study(
     request = next(r for r in preparation.bundle.requests if r.request_id == request_id)
     from harness.core.prospective import verify_freeze
 
-    verify_freeze(request, frozen_bundle)
+    individual_freeze = frozen_bundle
+    if preparation.mode == "primary":
+        verify_primary_freeze(preparation, frozen_bundle)
+        if not request.selection.requires_human:
+            individual_freeze = None
+    verify_freeze(request, individual_freeze)
     phase = ready.phase
     allowed = (
         "primary_judge"
@@ -1783,7 +1788,7 @@ def judge_study(
             request_id,
             source_loader=source_loader,
             store=store,
-            frozen_bundle=frozen_bundle,
+            frozen_bundle=individual_freeze,
             scorer_factory=lambda: controlled_judge(
                 admission, operation, contract.evaluator.judge, credential, delegate
             ),

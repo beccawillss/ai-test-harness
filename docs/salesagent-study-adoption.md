@@ -212,9 +212,12 @@ the new admission path.
 6. New-launcher `judge --preparation DIR --request-id all --frozen HUMAN_FREEZE`
    binds the same source/contract and fresh readiness. All 50 primary judgments
    use the existing prospective path and independently preserved scorer results.
-   The complete 12-response freeze is checked before the first batch call; only
-   protected requests receive its receipt. Missing, incomplete or foreign freezes
-   block the whole batch before credentials. New-launcher `primary-report` binds
+   The complete 12-response freeze is checked before the first batch call and
+   inside `judge_study()` for every primary request, including direct library
+   calls for unprotected responses. Supply the full freeze in both cases; only
+   protected requests receive an individual proof in the prospective result.
+   Missing, incomplete or foreign freezes block admission, credentials and
+   provider dispatch. New-launcher `primary-report` binds
    the admitted source and results; existing `render` displays that saved analysis.
    `human-report` accepts the same `--preparation` and `--frozen` with primary
    results for agreement analysis. Both reports require the full human freeze.
@@ -388,6 +391,31 @@ reproduction and final verification. Documentation link/whitespace/scope checks
 passed, with all 237 protected original tracked files unchanged. No credentials,
 account configuration, live provider calls, actual Study freeze or Study execution
 were used. PR approval and merge remain separate human decisions.
+
+### PR #39 primary human-freeze correction
+
+The P1 review finding was reproduced on commit `bef5bf24565552d9899e4dcfa5cecacf4c90810b`:
+a direct unprotected `judge_study()` call could dispatch without the complete
+human freeze. The library boundary now calls `verify_primary_freeze()` for
+every primary request before admission, credential acquisition or dispatch.
+Callers supply the complete freeze for protected and unprotected requests; the
+wrapper forwards an individual receipt only for protected requests. The launcher
+and synthetic fixtures follow this contract. Generic prospective judging and
+variance/replay receipt semantics remain unchanged.
+
+Final frozen-source verification: **57 focused tests passed**, with one optional
+application module skipped; **493 relevant regressions passed**. The direct-call
+regression rejects missing, incomplete and foreign freezes for both request
+types without changing admission state or acquiring credentials/calling a
+provider. After a valid complete freeze, both request types succeed and only
+protected results contain individual proofs. The full valid/malformed replay
+workflows passed (298.98 s / 297.76 s), retaining the 50 primary judgments,
+30 variance judgments and conditional replay checks. Ruff check/format and mypy
+(70 source files) passed. Code and test hashes remained frozen during checks.
+Commands, environment, reproduction, logs, JUnit results and source hashes are
+retained privately in `reports/study-v1-execution-qa/pr39-primary-freeze/`.
+Only four files within the approved six-file scope changed. No live execution,
+credentials, dependency changes or merge were performed by this correction.
 
 ## Current no-match capture contract
 
@@ -653,8 +681,10 @@ commit and fixture facts are not remote attestations from trace labels.
    draft. Freeze the complete matching annotations using existing receipts.
 6. `judge_request()` validates the complete study/preparation policy. Protected
    requests then pass the generic receipt/roster gate before the judge factory
-   is constructed. Unprotected requests can be judged independently. Calls use
-   the same captured response and exact prepared prompt/configuration.
+   is constructed. This lower-level API permits independent unprotected calls;
+   the approved bounded path instead uses `judge_study()`, which requires the
+   complete human freeze for every primary call. Calls use the same captured
+   response and exact prepared prompt/configuration.
 7. Save the returned result once; then construct a separate derived analysis.
    Do not modify source runs or substitute a different primary observation.
 
