@@ -1,0 +1,90 @@
+name: Harness CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: ${{ github.event_name == 'pull_request' && 'PR checks' || 'Offline regression' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # Include the PR merge commit's base parent.
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.25'
+          checksum: 1db18b5e76fa645a7f3865773139bdec8e2d46adbdbb35e7410b34fa8015ccd2
+          enable-cache: false
+
+      - name: Install locked development dependencies
+        run: |
+          uv sync --locked --no-install-project
+          .venv/bin/python --version
+
+      - name: Lint and type-check
+        run: |
+          .venv/bin/ruff check src tests examples
+          PYTHONPATH=src .venv/bin/mypy src
+
+      - name: Check formatting of changed Python files
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only --diff-filter=ACMRT -z "$BASE_SHA" HEAD -- '*.py' |
+            xargs -0 -r .venv/bin/ruff format --check --
+
+      - name: Run critical and changed tests
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Keep filenames NUL-delimited and run each module only once.
+          {
+            printf '%s\0' tests/test_{models,runner,store,dataset,execution_control}.py \
+              tests/test_{structured_assertions,output_contracts,comparison,suites}.py \
+              tests/test_{openai_judge,salesagent_target,salesagent_security,canary_controller_v3}.py
+            git diff --name-only --diff-filter=ACMRT -z "$BASE_SHA" HEAD -- \
+              ':(glob)tests/**/test_*.py' ':(exclude)tests/test_canary_controller.py'
+          } | sort -zu | xargs -0 env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
+            .venv/bin/python -m pytest -q -rs --tb=short
+
+      - name: Run maintained offline regression
+        if: github.event_name != 'pull_request'
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
+            .venv/bin/python -m pytest -q -rs --tb=short tests/ --ignore=tests/test_canary_controller.py
+
+      - name: Build and smoke-test the installed wheel
+        run: |
+          uv build --offline --wheel
+          uv pip install --offline --no-deps --python .venv/bin/python dist/*.whl
+          .venv/bin/python -I -c 'from harness.core.runner import run'
+
+      - name: Deliver the verified main build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-${{ github.sha }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7

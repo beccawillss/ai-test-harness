@@ -43,3 +43,24 @@ See [test taxonomy, suites and reporting](docs/test-taxonomy-and-suites.md) for
 descriptor authoring, validation, fingerprints, suite execution, grouped evidence
 and qualified comparisons. The [offline example](examples/taxonomy_suites.py)
 requires an explicit output directory and uses only deterministic fakes.
+
+## GitHub Actions
+
+[Harness CI](.github/workflows/harness.yml) uses the repository's
+`.python-version` and `uv.lock`. Every run checks lint and types, runs offline
+tests, then builds a wheel and imports the runner from the installed package.
+
+| Trigger | Test coverage | Delivery |
+| --- | --- | --- |
+| Pull request into `main` | Critical harness and security tests plus added or changed `tests/**/test_*.py` modules. Ruff also checks formatting on changed Python files. | Check results on the PR |
+| Push to `main` | Maintained offline regression | Downloadable wheel in the run's artifacts for seven days |
+| Manual run | Maintained offline regression on the selected ref | Check results only |
+
+For broader checks before merging, select **Actions → Harness CI → Run workflow**
+and choose the feature branch. Open the pytest step for failures and skip reasons.
+The loopback controller exclusion and opt-in integrations described above apply
+to every run. Pytest receives a clean environment without provider credentials
+or integration flags. Dependency setup requires network access.
+
+The workflow never invokes a live evaluation, publishes to a package registry
+or deploys a service. Human review and independent QA still apply.
