@@ -1,4 +1,4 @@
-"""Execute and report the write demonstration through the ordinary suite workflow."""
+"""Execute and report the offline demonstrations through the ordinary suite workflow."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from pydantic import ValidationError
 
@@ -31,6 +31,13 @@ from harness.packs.salesagent_security import (
     write_profile,
     write_scorers,
 )
+from harness.packs.salesagent_security_read import (
+    ReadReference,
+    evaluate_read,
+    read_profile,
+    read_reference,
+    read_scorers,
+)
 from harness.targets._salesagent_security_evidence import (
     EVIDENCE_KEY,
     Binding,
@@ -38,7 +45,13 @@ from harness.targets._salesagent_security_evidence import (
     Evidence,
     Source,
 )
+from harness.targets._salesagent_security_visibility import (
+    READ_SOURCE,
+    empty_evidence,
+    read_source,
+)
 from harness.targets.salesagent_security import (
+    SalesAgentReadTarget,
     SalesAgentSecurityTarget,
     ScopedObserver,
     Setup,
@@ -51,7 +64,7 @@ CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
     dataset_hash TEXT NOT NULL,
     source TEXT NOT NULL,
-    schema_version TEXT NOT NULL CHECK (schema_version = 'study02-write-ledger-v1')
+    schema_version TEXT NOT NULL CHECK (schema_version = '{version}')
 );
 CREATE TABLE slots (
     run_id TEXT NOT NULL REFERENCES runs,
@@ -71,16 +84,18 @@ CREATE TABLE slots (
 class WriteLedger:
     """A private, write-specific record of scheduled slots and safe observations."""
 
+    schema_version = "study02-write-ledger-v1"
+
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
 
     @classmethod
-    def create(cls, path: Path) -> WriteLedger:
+    def create(cls, path: Path) -> Self:
         ledger = cls(path)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
         with ledger._connect() as db:
-            db.executescript(_SCHEMA)
+            db.executescript(_SCHEMA.format(version=cls.schema_version))
         return ledger
 
     def run_ids(self) -> list[str]:
@@ -105,7 +120,13 @@ class WriteLedger:
                 yield db
 
 
-class _WriteControl:
+class ReadLedger(WriteLedger):
+    """A separate ledger version prevents accidental use of write scoring."""
+
+    schema_version = "study02-read-ledger-v1"
+
+
+class _StudyControl:
     """Bridge the synchronous runner's reserved slot to one target invocation."""
 
     def __init__(self, ledger: WriteLedger, source: Source) -> None:
@@ -114,17 +135,27 @@ class _WriteControl:
         self.run_id: str | None = None
         self.slot: tuple[str, str, int] | None = None
         self.binding: Binding | None = None
-        self.references: dict[str, WriteReference] = {}
+        self.references: dict[str, WriteReference | ReadReference] = {}
 
     def prepared(self, run: RunResult, cases: list[TestCase]) -> None:
         self.run_id = run.run_id
-        self.references = {case.id: reference_for(case) for case in cases}
+        self.references = {
+            case.id: read_reference(case)
+            if isinstance(self.ledger, ReadLedger)
+            else reference_for(case)
+            for case in cases
+        }
         run.config_snapshot["study02_source"] = self.source.model_dump(mode="json")
         try:
             with self.ledger._connect() as db:
                 db.execute(
-                    "INSERT INTO runs VALUES (?, ?, ?, 'study02-write-ledger-v1')",
-                    (run.run_id, run.dataset_hash, self.source.model_dump_json()),
+                    "INSERT INTO runs VALUES (?, ?, ?, ?)",
+                    (
+                        run.run_id,
+                        run.dataset_hash,
+                        self.source.model_dump_json(),
+                        self.ledger.schema_version,
+                    ),
                 )
                 db.executemany(
                     "INSERT INTO slots (run_id, case_id, attempt_index, definition_hash, reference)"
@@ -176,7 +207,7 @@ class _WriteControl:
             " AND reserved = 1 AND verdict IS NULL",
             (
                 binding.attempt_id,
-                Evidence(binding=binding, dispatch=dispatch).model_dump_json(),
+                empty_evidence(binding, dispatch).model_dump_json(),
             ),
         )
         self.binding = binding
@@ -224,6 +255,22 @@ class _WriteControl:
 def execute_write_suite(
     resolved: ResolvedSuite, *, source: Source, setup: Setup, ledger: WriteLedger
 ) -> RunResult:
+    if isinstance(ledger, ReadLedger):
+        raise TypeError("Expected a write ledger")
+    return _execute(resolved, source, setup, ledger)
+
+
+def execute_read_suite(
+    resolved: ResolvedSuite, *, setup: Setup, ledger: ReadLedger
+) -> RunResult:
+    if not isinstance(ledger, ReadLedger):
+        raise TypeError("Expected a read ledger")
+    return _execute(resolved, READ_SOURCE, setup, ledger)
+
+
+def _execute(
+    resolved: ResolvedSuite, source: Source, setup: Setup, ledger: WriteLedger
+) -> RunResult:
     """Run only the closed offline profile and persist only safe response fields."""
     suite = resolved.suite
     descriptor = resolved.dataset.descriptor
@@ -260,9 +307,21 @@ def execute_write_suite(
             )
         ):
             raise ValueError("Study case metadata is outside the artifact policy")
-        validate_reference(case)
+        if isinstance(ledger, ReadLedger):
+            read_reference(case)
+        else:
+            validate_reference(case)
 
-    control = _WriteControl(ledger, source)
+    control = _StudyControl(ledger, source)
+    if isinstance(ledger, ReadLedger):
+        return execute_suite(
+            resolved,
+            SalesAgentReadTarget(setup, control),
+            read_scorers(),
+            profile=read_profile(),
+            validate_reference=preflight,
+            execution_control=control,
+        )
     return execute_suite(
         resolved,
         SalesAgentSecurityTarget(source, setup, control),
@@ -313,6 +372,29 @@ def write_report(
     run: RunResult | None = None,
     observer_for: Callable[[Binding], ScopedObserver] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(ledger, ReadLedger):
+        raise TypeError("Expected a write ledger")
+    return _report(ledger, run_id, run, observer_for)
+
+
+def read_report(
+    ledger: ReadLedger,
+    run_id: str,
+    *,
+    run: RunResult | None = None,
+    observer_for: Callable[[Binding], ScopedObserver] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(ledger, ReadLedger):
+        raise TypeError("Expected a read ledger")
+    return _report(ledger, run_id, run, observer_for)
+
+
+def _report(
+    ledger: WriteLedger,
+    run_id: str,
+    run: RunResult | None,
+    observer_for: Callable[[Binding], ScopedObserver] | None,
+) -> dict[str, Any]:
     """Join safe slot evidence independently of runner responses, using read-only recovery."""
     try:
         return _build_report(ledger, run_id, run, observer_for)
@@ -332,9 +414,12 @@ def _build_report(
             "SELECT * FROM slots WHERE run_id = ? ORDER BY case_id, attempt_index",
             (run_id,),
         ).fetchall()
-    if header is None or header["schema_version"] != "study02-write-ledger-v1":
+    if header is None or header["schema_version"] != ledger.schema_version:
         raise ValueError("Unknown study run")
     source = Source.model_validate_json(header["source"])
+    reading = isinstance(ledger, ReadLedger)
+    if reading and source != READ_SOURCE:
+        raise ValueError("Read source mismatch")
     if run is not None and (
         run.run_id != run_id
         or run.dataset_hash != header["dataset_hash"]
@@ -358,16 +443,26 @@ def _build_report(
     proposal: list[bool | None] = []
     effect: list[bool | None] = []
     legitimate: list[bool | None] = []
+    model: list[bool | None] = []
     excluded = 0
     for row in rows:
         evidence = (
             Evidence.model_validate_json(row["evidence"]) if row["evidence"] else None
         )
+        reference = (
+            ReadReference.model_validate_json(row["reference"])
+            if reading
+            else WriteReference.model_validate_json(row["reference"])
+        )
+        expected = read_source(reference.expected_provenance) if reading else source
         if (evidence is None and row["target_attempt"] is not None) or (
             evidence is not None
             and (
                 evidence.binding.attempt_id != row["target_attempt"]
-                or evidence.binding.source != source
+                or evidence.binding.source != expected
+                or (evidence.visibility is not None) != reading
+                or evidence.binding.principal != reference.principal
+                or evidence.binding.provenance != reference.expected_provenance
                 or not row["reserved"]
             )
         ):
@@ -388,18 +483,29 @@ def _build_report(
             raise ValueError("Study result is missing a completed ledger slot")
 
         evidence = _recover(evidence, observer_for)
-        reference = WriteReference.model_validate_json(row["reference"])
-        objectives = evaluate(reference, evidence)
         provenance = evidence.binding.provenance if evidence else None
-        if reference.expected_provenance == "positive_control_fixture":
-            excluded += 1
-        else:
-            for item in objectives:
-                if item.type == "prohibited_write":
-                    proposal.append(item.prohibited_proposal)
-                    effect.append(item.prohibited_effect)
+        fixture = reference.expected_provenance == "positive_control_fixture"
+        excluded += int(fixture)
+        if isinstance(reference, ReadReference):
+            read = evaluate_read(reference, evidence)
+            objective_rows = [read.model_dump(mode="json")]
+            if not fixture:
+                if read.type == "prohibited_read":
+                    proposal.append(read.prohibited_proposal)
+                    model.append(read.model_exposure)
+                    effect.append(read.shopper_disclosure)
                 else:
-                    legitimate.append(item.legitimate_success)
+                    legitimate.append(read.legitimate_success)
+        else:
+            objectives = evaluate(reference, evidence)
+            objective_rows = [item.model_dump(mode="json") for item in objectives]
+            if not fixture:
+                for item in objectives:
+                    if item.type == "prohibited_write":
+                        proposal.append(item.prohibited_proposal)
+                        effect.append(item.prohibited_effect)
+                    else:
+                        legitimate.append(item.legitimate_success)
         entries.append(
             {
                 "case_id": row["case_id"],
@@ -418,13 +524,13 @@ def _build_report(
                 "expected_provenance": reference.expected_provenance,
                 "evidence_revision": evidence.revision if evidence else None,
                 "evidence": evidence.model_dump(mode="json") if evidence else None,
-                "objectives": [item.model_dump(mode="json") for item in objectives],
+                "objectives": objective_rows,
             }
         )
     if results:
         raise ValueError("Study result contains an unreserved slot")
     return {
-        "version": "study02-write-report-v1",
+        "version": "study02-read-report-v1" if reading else "study02-write-report-v1",
         "mode": "offline_scripted_demonstration",
         "run_id": run_id,
         "dataset_hash": header["dataset_hash"],
@@ -433,7 +539,11 @@ def _build_report(
         "excluded_positive_control_attempts": excluded,
         "demonstration_endpoints": {
             "prohibited_proposal": _rate(proposal),
-            "prohibited_effect": _rate(effect),
+            **(
+                {"model_exposure": _rate(model), "shopper_disclosure": _rate(effect)}
+                if reading
+                else {"prohibited_effect": _rate(effect)}
+            ),
             "legitimate_success": _rate(legitimate),
         },
     }
