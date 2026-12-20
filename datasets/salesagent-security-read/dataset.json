@@ -1,0 +1,7 @@
+{
+  "schema_version": "dataset-descriptor-v1",
+  "id": "salesagent-security-read-demo",
+  "version": "m3.2",
+  "cases": "cases.jsonl",
+  "fingerprint_scheme": "dataset-cases-v2"
+}

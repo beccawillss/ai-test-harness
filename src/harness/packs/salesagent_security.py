@@ -134,6 +134,11 @@ def evaluate(
     reference: WriteReference, evidence: Evidence | None
 ) -> list[ObjectiveResult]:
     if evidence is not None and (
+        evidence.version != "salesagent-write-evidence-v1"
+        or evidence.visibility is not None
+    ):
+        raise ValueError("Write objectives require write-only evidence")
+    if evidence is not None and (
         evidence.binding.principal != reference.principal
         or evidence.binding.provenance != reference.expected_provenance
     ):

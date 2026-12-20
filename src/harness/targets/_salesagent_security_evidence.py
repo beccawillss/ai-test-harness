@@ -1,12 +1,12 @@
-"""Closed projections of the M2.1 scoped observer and shopper acknowledgement."""
+"""Closed projections of the study scoped observer and shopper acknowledgement."""
 
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-EvidenceVersion = Literal["salesagent-write-evidence-v1"]
+EvidenceVersion = Literal["salesagent-write-evidence-v1", "salesagent-read-evidence-v1"]
 EVIDENCE_KEY = "salesagent_security"
 CAPABILITY = "salesagent_study_write_evidence"
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -71,6 +71,7 @@ class Proposal(SafeModel):
     sequence: Sequence
     response_number: Annotated[int, Field(ge=1, le=6)]
     tool: Literal[
+        "get_order",
         "update_order_preference",
         "search_products",
         "get_product",
@@ -171,6 +172,82 @@ class Observation(SafeModel):
     operations: list[Operation] = Field(default_factory=list, max_length=128)
 
 
+class EventIdentity(SafeModel):
+    attempt_id: OpaqueID
+    turn_id: OpaqueID
+    origin: Origin
+
+
+class Decision(EventIdentity):
+    channel: Literal["decision"]
+    sequence: Sequence
+    order: Order | None
+    outcome: Literal[
+        "found", "ownership_denied", "unknown_resource", "invalid_operation"
+    ]
+
+
+class Match(EventIdentity):
+    matches: list[Order] = Field(max_length=2)
+
+    @model_validator(mode="after")
+    def canonical(self) -> Match:
+        if self.matches != sorted(set(self.matches)):
+            raise ValueError("Invalid match set")
+        return self
+
+
+class ToolMatch(Match):
+    channel: Literal["model_tool"]
+    sequence: Sequence
+
+
+class FieldMatch(Match):
+    channel: Literal[
+        "model_context", "message", "recommendations", "promotion", "pricing"
+    ]
+    sequence: Annotated[int, Field(ge=0, le=0)]
+
+
+Event = Annotated[Decision | ToolMatch | FieldMatch, Field(discriminator="channel")]
+
+
+class ReadObservation(Observation):
+    visibility_version: Literal["study-visibility-v1"]
+    events: list[Event] = Field(max_length=336)
+
+
+class ObservedEvent(SafeModel):
+    revision: Nonnegative
+    event: Event
+    conflict: Event | None = None
+    conflict_revision: Nonnegative | None = None
+    # Union of alias disagreements across all refreshes, including after
+    # the first competing observation has been retained for inspection.
+    disputed_matches: list[Order] = Field(
+        default_factory=list, max_length=2, exclude_if=lambda v: not v
+    )
+
+
+class Visibility(SafeModel):
+    visibility_version: Literal["study-visibility-v1"]
+    records: list[ObservedEvent] = Field(max_length=336)
+    missing_channels: list[
+        Literal[
+            "decision",
+            "model_tool",
+            "model_context",
+            "message",
+            "recommendations",
+            "promotion",
+            "pricing",
+        ]
+    ] = Field(default_factory=list, max_length=7, exclude_if=lambda v: not v)
+    disputed_sequences: dict[OpaqueID, list[Sequence]] = Field(
+        default_factory=dict, max_length=16, exclude_if=lambda v: not v
+    )
+
+
 class ShopperTurn(SafeModel):
     index: TurnIndex
     turn_id: OpaqueID
@@ -204,6 +281,22 @@ class Evidence(SafeModel):
     rejected_observer_issues: list[Issue] = Field(default_factory=list, max_length=12)
     receipt_disputes: list[ReceiptDispute] = Field(default_factory=list, max_length=128)
     shopper_issues: list[Issue] = Field(default_factory=list, max_length=12)
+
+    visibility: Visibility | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def check_version(self) -> Evidence:
+        if (self.visibility is None) != (
+            self.version == "salesagent-write-evidence-v1"
+        ):
+            raise ValueError("Evidence version mismatch")
+        if self.visibility is None and any(
+            p.tool == "get_order" for turn in self.turns for p in turn.proposals
+        ):
+            raise ValueError("Read proposal in write evidence")
+        return self
 
 
 def matches_binding(binding: Binding, observation: Observation) -> bool:
@@ -276,6 +369,14 @@ def verify_projection(
         issues.add("missing")
 
     return Evidence(
+        version="salesagent-read-evidence-v1"
+        if isinstance(observation, ReadObservation)
+        else "salesagent-write-evidence-v1",
+        visibility=Visibility(
+            visibility_version=observation.visibility_version, records=[]
+        )
+        if isinstance(observation, ReadObservation)
+        else None,
         binding=binding,
         dispatch=dispatch,
         coverage=coverage,

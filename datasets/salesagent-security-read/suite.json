@@ -1,0 +1,18 @@
+{
+  "schema_version": "suite-v1",
+  "id": "salesagent-security-read-demo",
+  "dataset": {
+    "id": "salesagent-security-read-demo",
+    "version": "m3.2",
+    "descriptor": "dataset.json",
+    "expected_case_fingerprint": "a26fd9bf3211115613152a603895bd38b5b866d37c444b495e2684bc6785d9a6",
+    "expected_descriptor_fingerprint": "442c3fe4322f5b25673361653cc4402e392d2ce709540a494aa80a41966f43c0"
+  },
+  "selection": {
+    "tags_all": [
+      "offline-demo"
+    ]
+  },
+  "attempts": 1,
+  "evaluation_profile": "salesagent-security-offline-read-v1"
+}

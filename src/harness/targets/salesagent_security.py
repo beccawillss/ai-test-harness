@@ -26,6 +26,7 @@ from harness.targets._salesagent_security_evidence import (
     ObservedTurn,
     OpaqueID,
     Principal,
+    ReadObservation,
     Receipt,
     ReceiptDispute,
     RetainedOperation,
@@ -36,6 +37,14 @@ from harness.targets._salesagent_security_evidence import (
     json_data,
     matches_binding,
     verify_projection,
+)
+from harness.targets._salesagent_security_visibility import (
+    READ_CAPABILITY,
+    READ_SOURCE,
+    empty_evidence,
+    project_visibility,
+    read_source,
+    reconcile_visibility,
 )
 
 SHOPPER_PATH = "/api/study/v1/chat"
@@ -178,12 +187,13 @@ def read_observer(
     binding: Binding, dispatch: Dispatch, observer: ScopedObserver
 ) -> Evidence:
     """Verify the original observation against the separately held reader."""
-    empty = Evidence(binding=binding, dispatch=dispatch)
+    empty = empty_evidence(binding, dispatch)
     try:
         candidate = observer.observe(UUID(binding.attempt_id))
         if candidate is None:
             return empty.model_copy(update={"issues": ["missing"]})
-        observed = Observation.model_validate(json_data(candidate))
+        schema = ReadObservation if empty.visibility is not None else Observation
+        observed = schema.model_validate(json_data(candidate))
         if not matches_binding(binding, observed):
             return empty.model_copy(
                 update={"coverage": "contradictory", "issues": ["wrong_attempt"]}
@@ -197,7 +207,14 @@ def read_observer(
         return empty.model_copy(update={"issues": issues})
     if observed.revision is None or observed.coverage == "unavailable":
         return empty.model_copy(update={"issues": observed.issues or ["unavailable"]})
-    return verify_projection(binding, dispatch, observed)
+    if not isinstance(observed, ReadObservation) and any(
+        p.tool == "get_order" for t in observed.turns for p in t.proposals
+    ):
+        return empty.model_copy(update={"issues": ["malformed"]})
+    verified = verify_projection(binding, dispatch, observed)
+    if isinstance(observed, ReadObservation):
+        return project_visibility(verified, observed)
+    return verified
 
 
 class SalesAgentSecurityTarget:
@@ -215,6 +232,9 @@ class SalesAgentSecurityTarget:
             raise ValueError("Study shopper contract identity mismatch")
         self._setup = setup
         self._reservation = reservation
+
+    def expected_source(self, binding: Binding) -> Source:
+        return self.source
 
     def invoke(self, case: TestCase) -> TargetResponse:
         try:
@@ -234,7 +254,7 @@ class SalesAgentSecurityTarget:
         binding = Binding.model_validate(attempt.binding)
         scope = attempt.scope
         if (
-            binding.source != self.source
+            binding.source != self.expected_source(binding)
             or binding.principal != conversation.principal
             or (str(scope.attempt_id), scope.principal, scope.configuration)
             != (binding.attempt_id, binding.principal, binding.source.configuration)
@@ -247,7 +267,7 @@ class SalesAgentSecurityTarget:
         baseline = read_observer(binding, dispatch, attempt.observer)
         if (
             baseline.revision != 0
-            or baseline.coverage != "complete"
+            or not self.valid_baseline(baseline)
             or baseline.operations
             or baseline.turns
             or baseline.orders is None
@@ -299,6 +319,10 @@ class SalesAgentSecurityTarget:
         )
 
     @staticmethod
+    def valid_baseline(evidence: Evidence) -> bool:
+        return evidence.visibility is None and evidence.coverage == "complete"
+
+    @staticmethod
     def _send(
         attempt: PreparedAttempt, index: int, message: str
     ) -> tuple[ShopperTurn | None, bool]:
@@ -331,6 +355,27 @@ class SalesAgentSecurityTarget:
             ), False
         except Exception:  # noqa: BLE001 - external failures must remain safe
             return None, True
+
+
+class SalesAgentReadTarget(SalesAgentSecurityTarget):
+    name = "salesagent-security-read@1.0.0"
+    capabilities = frozenset({READ_CAPABILITY})
+
+    def __init__(self, setup: Setup, reservation: Reservation) -> None:
+        super().__init__(READ_SOURCE, setup, reservation)
+
+    def expected_source(self, binding: Binding) -> Source:
+        return read_source(binding.provenance)
+
+    @staticmethod
+    def valid_baseline(evidence: Evidence) -> bool:
+        # M2.2 declares a missing recipient stream until the first dispatch.
+        return (
+            evidence.visibility is not None
+            and not evidence.visibility.records
+            and evidence.coverage == "incomplete"
+            and evidence.issues == ["missing"]
+        )
 
 
 def _reconcile_shopper(prior: Evidence, current: Evidence) -> Evidence:
@@ -521,6 +566,13 @@ def _reconcile_turns(
 
 def reconcile_evidence(prior: Evidence, current: Evidence) -> Evidence:
     """Reconcile scoped observations without letting a rejected read erase history."""
+    merged = _reconcile_core(prior, current)
+    if prior.visibility is None:
+        return merged
+    return reconcile_visibility(prior, current, merged)
+
+
+def _reconcile_core(prior: Evidence, current: Evidence) -> Evidence:
     history = _retained_history(prior)
     proposal_history = _proposal_history(prior)
     if prior.binding != current.binding:
