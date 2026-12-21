@@ -11,10 +11,28 @@ PYTHONPATH=src .venv/bin/python -m harness.observatory \
 ```
 
 Open the HTML file directly in a browser. The report needs no server or JavaScript.
-Open a finding to see its history, then follow a run link to the corresponding
-timeline disclosure. After closing the run, Tab to **Return to** and the finding
+The left navigation links to the overview, runs, findings and evidence quality.
+On narrow screens the rail keeps its icons and accessible link names. The report
+uses the system appearance and locally installed fonts with system fallbacks.
+It makes no network requests. No font installation is required.
+
+Select a bar to reach its numbered run, or open a finding and follow an event
+link to the corresponding run. After closing the run, Tab to **Return to** and the finding
 ID. A shared run has a link for each finding. Browser Back can restore the
 scroll position while leaving focus on an off-screen run.
+
+## Reading the dashboard
+
+Each bar shows command entries for one run. The solid section counts entries
+with at least one reference, and hatching marks entries without one. The total
+percentage pools entries across runs with supplied counts. A command with
+multiple references contributes once. This measures the availability of
+pointers. Whether anyone checked the evidence remains unverified.
+
+A missing command list shows **Unknown** and contributes no counts. An empty
+list contributes zero commands and counts as a reporting run. With no commands
+in the denominator the report omits the percentage. Narrow layouts and longer
+histories use horizontal bars. The numbers and links remain available in text.
 
 Gate recommendations and closure reports are agent assertions. Task completion
 is separate. The headline uses the latest dated PR-readiness start, comparing

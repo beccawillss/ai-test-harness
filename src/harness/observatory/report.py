@@ -59,11 +59,121 @@ BASIS = {
 }
 
 
+# Fixed paths only. Every navigation link has a text label independent of its icon.
+ICONS = {
+    "main": "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+    "timeline": "M2 12h4l3-7 5 14 3-7h5",
+    "findings": "M5 21V3h8l1 2h6v9h-6l-1-2H5",
+    "evidence": "M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h3",
+    "cycles": "M3 12V9l3-4h14l-3-3m3 3-3 3 M21 12v3l-3 4H4l3 3m-3-3 3-3",
+}
+
+
+def _icon(name: str) -> str:
+    return (
+        '<svg aria-hidden="true" class="icon" viewBox="0 0 24 24">'
+        f'<path d="{ICONS[name]}"/></svg>'
+    )
+
+
+def _navigation() -> str:
+    sections = (
+        ("main", "Overview"),
+        ("timeline", "Runs"),
+        ("findings", "Findings"),
+        ("evidence", "Evidence"),
+    )
+    links = "".join(
+        f'<a href="#{target}" title="{title}">{_icon(target)}<span>{title}</span></a>'
+        for target, title in sections
+    )
+    return (
+        '<nav aria-label="Report sections">'
+        '<span aria-hidden="true" class="orbit"></span>'
+        f'{links}<svg class="stars" aria-hidden="true" viewBox="0 0 60 160">'
+        '<path d="M30 150 53 117 21 85 42 61 50 28"/>'
+        '<path d="M21 78l1 6 5 1-5 1-1 6-1-6-5-1 5-1Z"/>'
+        '<circle cx="30" cy="150" r="1.6"/><circle cx="53" cy="117" r="1.6"/>'
+        '<circle cx="42" cy="61" r="1.5"/><circle cx="50" cy="28" r="2"/>'
+        "</svg></nav>"
+    )
+
+
+def _coverage_chart(runs: tuple[Run, ...]) -> str:
+    # The importer provides both counts together. A missing list has no denominator.
+    known = [run.coverage for run in runs if run.coverage.commands is not None]
+    total = sum(item.commands or 0 for item in known)
+    linked = sum(item.commands_with_reference or 0 for item in known)
+    coverage = f"{linked:,} of {total:,}" if known else "Unknown"
+    largest = max((item.commands or 0 for item in known), default=0)
+    step = max(1, (largest + 3) // 4)
+    axis = "".join(f"<span>{tick * step:,}</span>" for tick in range(4, -1, -1))
+    bars = []
+    for index, run in enumerate(runs, 1):
+        count = run.coverage.commands
+        refs = run.coverage.commands_with_reference
+        if count is None or refs is None:
+            value, label = "Unknown", "Command count unknown"
+            filled = missing = 0.0
+        else:
+            value = f"{refs:,}/{count:,}" if count else "0"
+            label = (
+                f"commands with a reference, {refs:,} of {count:,}"
+                if count
+                else "No commands"
+            )
+            filled = 100 * refs / (4 * step)
+            missing = 100 * (count - refs) / (4 * step)
+        bars.append(f"""<li>
+          <a href="#run-{index}" aria-label="Run {index:02}, {label}. {escape(run.label)}">
+            <span class="bar" style="--filled:{filled:.5f}%;--missing:{missing:.5f}%">
+              <span>{value}</span></span>
+            <span>Run {index:02}</span>
+          </a>
+        </li>""")
+    if total:
+        ratio = linked / total
+        # Move long counts below the ring instead of overlapping its inner edge.
+        ring = "ring" if total < 1000 else "ring large"
+        graphic = f"""<div class="{ring}" style="--portion:{360 * ratio:.6f}deg">
+          <span>{ratio:.1%}</span></div>"""
+        legend = f"""<dl class="split">
+          <div><dt>With a reference</dt><dd>{linked:,}</dd></div>
+          <div><dt>Without</dt><dd>{total - linked:,}</dd></div></dl>"""
+    else:
+        graphic = ""
+        legend = (
+            "<p>No commands recorded.</p>" if known else "<p>Counts unavailable.</p>"
+        )
+    layout = "list" if len(runs) > 8 or largest > 999 or not total else "plot"
+    unit = "run" if len(runs) == 1 else "runs"
+    return f"""<div class="charts">
+      <section class="panel" aria-labelledby="by-run">
+        <div class="panel-head"><h2 id="by-run">Command references by run</h2>
+          <p class="legend"><span>With a reference</span><span>Without</span></p></div>
+        <div class="series {layout}">
+          <div class="axis" aria-hidden="true">{axis}</div>
+          <ol>{"".join(bars)}</ol>
+        </div>
+      </section>
+      <section class="panel coverage" aria-labelledby="coverage">
+        <h2 id="coverage">Reference coverage</h2>
+        <div class="distribution">
+          <div>{graphic}<dl><dt>Command reference coverage</dt><dd>{coverage}</dd></dl></div>
+          {legend}
+        </div>
+        <p>Counts from {len(known)} of {len(runs)} {unit}. Evidence inspection is unverified.</p>
+      </section>
+    </div>"""
+
+
 def _decision(value: Decision) -> str:
     return f'<span class="decision {value}">{DECISION[value]}</span>'
 
 
-def _run_rows(run: Run, anchors: dict[str, str], labels: dict[str, str]) -> str:
+def _run_rows(
+    number: int, run: Run, anchors: dict[str, str], labels: dict[str, str]
+) -> str:
     start = run.execution.start
     end = run.execution.end
     start_time = (
@@ -94,7 +204,7 @@ def _run_rows(run: Run, anchors: dict[str, str], labels: dict[str, str]) -> str:
             f"<li>{LINK[link.kind]} {target}<small>{BASIS[link.basis]}</small></li>"
         )
     link_section = (
-        '<h4>Run links</h4><ul class="plain">' + "".join(links) + "</ul>"
+        '<h3>Run links</h3><ul class="plain">' + "".join(links) + "</ul>"
         if links
         else ""
     )
@@ -113,13 +223,13 @@ def _run_rows(run: Run, anchors: dict[str, str], labels: dict[str, str]) -> str:
         note = " · ".join(results + ([f"References {ids}"] if ids else []))
         checks.append(f"<li>{escape(check.label)}<small>{note}</small></li>")
     check_section = (
-        '<h4>Reported checks</h4><ul class="plain">' + "".join(checks) + "</ul>"
+        '<h3>Reported checks</h3><ul class="plain">' + "".join(checks) + "</ul>"
         if checks
         else ""
     )
     notes = "".join(f"<li>{escape(note)}</li>" for note in run.review_notes)
     note_section = (
-        f'<h4>Scope notes</h4><ul class="plain">{notes}</ul>' if notes else ""
+        f'<h3>Scope notes</h3><ul class="plain">{notes}</ul>' if notes else ""
     )
     refs = run.coverage.ids
     reference_section = (
@@ -146,11 +256,13 @@ def _run_rows(run: Run, anchors: dict[str, str], labels: dict[str, str]) -> str:
     return_links = f'<div class="returns">{returns}</div>' if returns else ""
     return f"""<li><details class="run">
       <summary id="{anchors[run.id]}">
-        <span class="row-copy"><span class="eyebrow">{STAGE[run.stage]} · {ROLE[run.role]}</span>
-          <strong>{escape(run.label)}</strong><small>{start_time}</small></span>
-        <span class="row-result">{_decision(run.outcome.recommendation)}<small>{GATE[run.outcome.gate]}</small></span>
+        <span class="number">{number:02}</span>
+        <strong>{escape(run.label)}</strong><small>{start_time}</small>
+        <span class="gate">{GATE[run.outcome.gate]}</span>
+        {_decision(run.outcome.recommendation)}
       </summary>
       <div class="detail">
+        <p class="eyebrow">{STAGE[run.stage]} · {ROLE[run.role]}</p>
         <dl>
           <div><dt>Task status</dt><dd>{run.outcome.task_status.capitalize()}</dd></div>
           <div><dt>Recorded end</dt><dd>{end_time}</dd></div>
@@ -182,6 +294,11 @@ def _current_state(events: list[FindingEvent], runs: dict[str, Run]) -> str:
     return next(iter(possible)) if len(possible) == 1 else "unknown"
 
 
+def _summary(text: str) -> str:
+    """Allow narrow screens to break underscored terms without changing copied text."""
+    return escape(text).replace("_", "_<wbr>")
+
+
 def _finding_rows(
     events: list[FindingEvent],
     state: str,
@@ -203,14 +320,14 @@ def _finding_rows(
         history.append(f"""<li>
           <span class="eyebrow">{EVENT[event.state]}</span>
           <a href="#{anchors[run.id]}">{escape(run.label)}</a>
-          <p>{escape(event.summary)}</p>
+          <p>{_summary(event.summary)}</p>
           <small>{DECISION[run.outcome.recommendation]} · {GATE[run.outcome.gate]}</small>
           {verification}
         </li>""")
     return f"""<li><details class="finding">
       <summary id="finding-{escape(first.id)}" tabindex="0">
         <span class="row-copy"><span class="eyebrow">{escape(first.id)} · {(severity or "Unknown severity").capitalize()}</span>
-          <strong>{escape(first.summary)}</strong></span>
+          <strong>{_summary(first.summary)}</strong></span>
         <span class="row-result state {state}">{EVENT[state]}</span>
       </summary>
       <ol class="history">{"".join(history)}</ol>
@@ -268,10 +385,16 @@ def render(snapshot: Snapshot) -> str:
     decisions = Counter(run.outcome.recommendation for run in runs.values())
     states = {ident: _current_state(events, runs) for ident, events in findings.items()}
     closed = sum(state == "closure_reported" for state in states.values())
-    commands = sum(run.coverage.commands or 0 for run in runs.values())
-    referenced = sum(run.coverage.commands_with_reference or 0 for run in runs.values())
-    command_sources = sum(run.coverage.commands is not None for run in runs.values())
-    coverage = f"{referenced:,} of {commands:,}" if command_sources else "Unknown"
+    roles: Counter[str] = Counter(run.role for run in runs.values())
+    role_summary = " · ".join(
+        f"{roles[key]} {label}"
+        for key, label in (
+            ("primary", "primary"),
+            ("reviewer", "QA"),
+            ("other", "other"),
+        )
+        if roles[key]
+    )
     skills = sum(
         bool(run.execution.skill and run.execution.skill.name) for run in runs.values()
     )
@@ -297,7 +420,9 @@ def render(snapshot: Snapshot) -> str:
         for decision in ("go", "no_go", "conditional_go", "unknown")
         if decisions[decision]
     )
-    run_rows = "".join(_run_rows(run, anchors, labels) for run in runs.values())
+    run_rows = "".join(
+        _run_rows(i, run, anchors, labels) for i, run in enumerate(runs.values(), 1)
+    )
     finding_rows = "".join(
         _finding_rows(events, states[ident], runs, anchors)
         for ident, events in findings.items()
@@ -320,52 +445,52 @@ def render(snapshot: Snapshot) -> str:
 </head>
 <body>
   <a class="skip" href="#main">Skip to report</a>
-  <header class="masthead"><div class="shell">
-    <span class="brand">Agent Observatory</span><span class="local">Local snapshot</span>
-  </div></header>
-  <main class="shell" id="main">
-    <section class="hero" aria-labelledby="workflow">
-      <div>
-        <p class="eyebrow">Workflow</p>
-        <h1 id="workflow">{escape(snapshot.workflow_name)}</h1>
-        <p>Run history, QA findings and the evidence available for this workflow.</p>
-      </div>
-      <div class="readiness">
-        <p class="eyebrow">Latest reported decision</p>
+  <div class="shell">
+  {_navigation()}
+  <main id="main" tabindex="-1">
+    <header>
+      <div><h1>Agent <em>Observatory</em></h1><p id="workflow">{escape(snapshot.workflow_name)}</p></div>
+      <span class="local">{_icon("evidence")}Local snapshot</span>
+    </header>
+    <div class="overview">
+      <dl class="metrics" aria-label="Counts derived from the imported records and mappings">
+        <div><dt aria-hidden="true">{_icon("timeline")}</dt><dt>Recorded runs</dt><dd>{len(runs)}</dd><dd><small>{role_summary}</small></dd></div>
+        <div><dt aria-hidden="true">{_icon("findings")}</dt><dt>Named findings</dt><dd>{len(findings)}</dd><dd><small>{closed} reported closed</small></dd></div>
+        <div><dt aria-hidden="true">{_icon("cycles")}</dt><dt>Correction cycles</dt><dd>{cycles}</dd><dd><small>Corrections with linked follow-up</small></dd></div>
+      </dl>
+      <section class="readiness" aria-labelledby="latest">
+        <span class="orbit" aria-hidden="true"></span>
+        <h2 class="eyebrow" id="latest">Latest reported decision</h2>
         <div class="result">{readiness}</div>
         <small>Owner acceptance, hosted CI and merge status are unverified in this snapshot.</small>
-      </div>
-    </section>
-    <dl class="metrics" aria-label="Counts derived from the imported records and mappings">
-      <div><dt>Recorded runs</dt><dd>{len(runs)}</dd><small>One workflow assigned by manifest</small></div>
-      <div><dt>Named findings</dt><dd>{len(findings)}</dd><small>{closed} reported closed</small></div>
-      <div><dt>Correction cycles</dt><dd>{cycles}</dd><small>Corrections with linked follow-up</small></div>
-      <div><dt>Command reference coverage</dt><dd>{coverage}</dd><small>From {command_sources} of {len(runs)} runs</small></div>
-    </dl>
+      </section>
+    </div>
+    {_coverage_chart(snapshot.runs)}
     <div class="columns">
       <section class="panel" aria-labelledby="timeline">
-        <div class="panel-head"><h2 id="timeline">Run timeline</h2><p>{breakdown} across their reported gates.</p></div>
+        <div class="panel-head"><h2 id="timeline" tabindex="-1">Run history</h2><p>{breakdown} across their reported gates.</p></div>
         <ol class="rows">{run_rows}</ol>
       </section>
       <section class="panel" aria-labelledby="findings">
-        <div class="panel-head"><h2 id="findings">Finding history</h2><p>Open a finding to trace its reported status through the runs.</p></div>
+        <div class="panel-head"><h2 id="findings" tabindex="-1">Finding history</h2><p>{closed} reported closed</p></div>
         {finding_body}
       </section>
     </div>
     <section class="panel evidence-panel" aria-labelledby="evidence">
-      <div class="panel-head"><h2 id="evidence">Evidence quality</h2><p>Counts come from the imported records and reviewed mappings. The check outcomes and finding events are agent-reported.</p></div>
+      <div class="panel-head"><h2 id="evidence" tabindex="-1">Evidence quality</h2><p>One workflow assigned by manifest. Counts come from the imported records and reviewed mappings. The check outcomes and finding events are agent-reported.</p></div>
       <dl>
-        <div><dt>Run links</dt><dd>{explicit} explicit report references · {reconstructed} reconstructed · {len(links) - len(resolved)} unresolved</dd>
-          <small>{parents} reported parent IDs</small></div>
+        <div><dt>Run links</dt><dd>{explicit} explicit report references · {reconstructed} reconstructed · {len(links) - len(resolved)} unresolved
+          <small>{parents} reported parent IDs</small></dd></div>
         <div><dt>Finding entries</dt><dd>{narratives} · {len(findings)} named findings</dd></div>
-        <div><dt>Recorded timing</dt><dd>{intervals} of {len(runs)} runs have an interval</dd><small>Full runtime and active work time are unknown.</small></div>
-        <div><dt>Skill declarations</dt><dd>{skills} of {len(runs)} runs</dd><small>Activation, reviewer independence and boundary enforcement are unverified.</small></div>
-        <div><dt>Evidence inspection</dt><dd>Unverified</dd><small>References are pointers copied from the source records.</small></div>
-        <div><dt>Execution measurement</dt><dd>{sum(run.execution.model_variant is not None for run in runs.values())} exact model variants · {token_runs} runs with tokens · {sum(run.execution.cost is not None for run in runs.values())} with cost</dd><small>Missing values are unknown.</small></div>
+        <div><dt>Recorded timing</dt><dd>{intervals} of {len(runs)} runs have an interval<small>Full runtime and active work time are unknown.</small></dd></div>
+        <div><dt>Skill declarations</dt><dd>{skills} of {len(runs)} runs<small>Activation, reviewer independence and boundary enforcement are unverified.</small></dd></div>
+        <div><dt>Evidence inspection</dt><dd>Unverified<small>References are pointers copied from the source records.</small></dd></div>
+        <div><dt>Execution measurement</dt><dd>{sum(run.execution.model_variant is not None for run in runs.values())} exact model variants · {token_runs} runs with tokens · {sum(run.execution.cost is not None for run in runs.values())} with cost<small>Missing values are unknown.</small></dd></div>
       </dl>
     </section>
     <footer>Agent Observatory · Snapshot schema {snapshot.schema_version}</footer>
   </main>
+  </div>
 </body>
 </html>
 """
