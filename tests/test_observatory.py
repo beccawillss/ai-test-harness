@@ -664,3 +664,102 @@ def test_resolved_report_aliases_still_count_once(local: LocalInputs) -> None:
     assert "1 explicit report references · 0 reconstructed · 0 unresolved" in html
     assert html.count("Addresses <a ") == 1
     assert "a.md" not in html
+
+
+def test_command_chart_uses_pooled_counts_and_timeline_order(
+    local: LocalInputs,
+) -> None:
+    # Averages of per-run percentages would incorrectly give 50%.
+    local.record("b.json", {"run_id": "b", "commands": [{}, {}, {}]}, label="Second")
+    local.record(
+        "a.json",
+        {"run_id": "a", "commands": [{"evidence": [PRIVATE, "more", PRIVATE]}]},
+        label='One "check" <only>',
+    )
+    local.record("c.json", {"run_id": "c"}, label="Missing")
+    local.record("d.json", {"run_id": "d", "commands": []}, label="Empty")
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    assert PRIVATE not in html
+    assert (
+        'href="#run-1" aria-label="Run 01, commands with a reference, 1 of 1. One &quot;check&quot; &lt;only&gt;"'
+        in html
+    )
+    assert (
+        'href="#run-2" aria-label="Run 02, commands with a reference, 0 of 3. Second"'
+        in html
+    )
+    assert "Run 03, Command count unknown. Missing" in html
+    assert "Run 04, No commands. Empty" in html
+    assert "<span>25.0%</span>" in html and "<dd>1 of 4</dd>" in html
+    assert "Counts from 3 of 4 runs" in html
+    assert "<dt>Without</dt><dd>3</dd>" in html
+    assert "Evidence inspection is unverified." in html
+    assert "--portion:90.000000deg" in html
+    assert "--filled:25.00000%;--missing:0.00000%" in html
+    assert "--filled:0.00000%;--missing:75.00000%" in html
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected", "sources"),
+    [({}, "Unknown", 0), ({"commands": []}, "0 of 0", 1)],
+)
+def test_no_percentage_without_denominator(
+    local: LocalInputs, fields: dict[str, Any], expected: str, sources: int
+) -> None:
+    local.record("sample.json", {"run_id": "sample", **fields})
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    summary = html.split('id="coverage"')[1].split("</section>")[0]
+    assert f"<dd>{expected}</dd>" in summary
+    assert f"Counts from {sources} of 1 run" in summary
+    assert "%" not in summary and "--portion" not in summary
+
+
+def test_dashboard_navigation_and_large_workflow(local: LocalInputs) -> None:
+    for index in range(100):
+        local.record(
+            f"{index}.json",
+            {"run_id": f"record-{index:02}", "commands": [{"evidence": [PRIVATE]}]},
+            label="Long " * 36,
+        )
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    assert PRIVATE not in html
+    nav = html.split("<nav ")[1].split("</nav>")[0]
+    for target in ("main", "timeline", "findings", "evidence"):
+        assert f'href="#{target}"' in nav
+        assert html.count(f'id="{target}"') == 1
+    for index in range(1, 101):
+        assert f'href="#run-{index}" aria-label="Run {index:02},' in html
+        assert html.count(f'id="run-{index}"') == 1
+    assert "<dd>100 of 100</dd>" in html and "<span>100.0%</span>" in html
+    assert "default-src 'none'" in html
+    assert "url(" not in html and "<script" not in html and "src=" not in html
+
+
+def test_finding_wrap_preserves_escaped_text(local: LocalInputs) -> None:
+    local.record(
+        "a.json",
+        {"run_id": "example", "findings": [PRIVATE]},
+        findings=[finding("raised", summary="Keep <unknown_code> & punctuation")],
+    )
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    assert html.count("Keep &lt;unknown_<wbr>code&gt; &amp; punctuation") == 2
+    assert PRIVATE not in html
+
+
+def test_six_run_reference_coverage(local: LocalInputs) -> None:
+    counts = [(10, 16), (15, 15), (11, 15), (13, 13), (9, 11), (7, 7)]
+    for i, (linked, total) in enumerate(counts):
+        commands = [{"evidence": [PRIVATE]}] * linked + [{}] * (total - linked)
+        local.record(f"{i}.json", {"run_id": f"run-{i}", "commands": commands})
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    assert PRIVATE not in html
+    assert "<dd>65 of 77</dd>" in html and "<span>84.4%</span>" in html
+    assert "<dt>Without</dt><dd>12</dd>" in html
+    assert "Counts from 6 of 6 runs" in html
+    for refs, count in counts:
+        assert f"<span>{refs}/{count}</span>" in html
