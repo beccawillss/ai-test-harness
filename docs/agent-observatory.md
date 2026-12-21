@@ -23,6 +23,13 @@ Simultaneous records must agree to establish a decision. IDs order the timeline
 only. Bare GO, NO-GO and CONDITIONAL GO and supported legacy statements for the
 mapped gate are recognised. Review other wording as unresolved.
 
+Each finding uses the latest dated run start among its open, correction and
+closure reports. Reports at that instant must agree. An undated report could
+be newer, so it must agree too. A disagreement or the absence of any dated
+report gives **Unknown**. A later dated report can supersede an earlier tie
+or reopen a finding. Carried-forward entries appear only in the history.
+Only findings whose current state is **Reported closed** count toward the total.
+
 ## Prepare the private manifest
 
 Use manifest schema version `1`. Keep real manifests and reports in the ignored

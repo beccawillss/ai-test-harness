@@ -523,6 +523,112 @@ def test_missing_target_identity_and_privacy(
     assert [link.target_id for link in run.links] == [None] * expected
 
 
+START = "2025-01-01T00:00:00Z"
+LATER = "2025-01-01T01:00:00Z"
+
+
+def finding_run(
+    local: LocalInputs,
+    run_id: str,
+    start: str | None,
+    state: str,
+    *,
+    other: str | None = None,
+) -> None:
+    events = [finding(state)]
+    if other:
+        events.append({**finding(other), "id": "OTHER", "source_entry": 2})
+    local.record(
+        f"record-{len(local.records)}.json",
+        {
+            "run_id": run_id,
+            "timing": {"start_utc": start},
+            "findings": [event["state"] for event in events],
+        },
+        findings=events,
+    )
+
+
+def finding_result(html: str, ident: str = "LAYOUT-02") -> tuple[str, int]:
+    summary = html.split(f'id="finding-{ident}"')[1].split("</summary>")[0]
+    badge = summary.split('class="row-result state ')[1].split(">")[1].split("<")[0]
+    count = html.split(" reported closed</small>")[0].rsplit("<small>", 1)[1]
+    return badge, int(count)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("opened", "closed"), [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("start", [START, "2024-12-31T19:00:00-05:00"])
+def test_finding_tied_conflict(
+    local: LocalInputs, reverse: bool, opened: str, closed: str, start: str
+) -> None:
+    finding_run(local, opened, START, "raised")
+    finding_run(local, closed, start, "closure_reported")
+    if reverse:
+        local.records.reverse()
+    local.write_manifest()
+    snapshot = load_snapshot(local.manifest)
+    assert [run.id for run in snapshot.runs] == ["a", "b"]
+    html = render(snapshot)
+    history = html.split('id="finding-LAYOUT-02"')[1].split("</details>")[0]
+    assert "Reported open" in history and "Reported closed" in history
+    assert 'href="#run-1"' in history and 'href="#run-2"' in history
+    assert html.count('href="#finding-LAYOUT-02"') == 2
+    assert finding_result(html) == ("Unknown", 0)
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([(START, "raised"), (None, "closure_reported")], ("Unknown", 0)),
+        ([(START, "closure_reported"), (None, "raised")], ("Unknown", 0)),
+        ([(None, "raised"), (None, "closure_reported")], ("Unknown", 0)),
+        ([(None, "closure_reported")], ("Unknown", 0)),
+        ([(START, "carried_forward")], ("Unknown", 0)),
+        ([(START, "raised"), (LATER, "carried_forward")], ("Reported open", 0)),
+        (
+            [(START, "closure_reported"), (None, "carried_forward")],
+            ("Reported closed", 1),
+        ),
+        (
+            [(START, "closure_reported"), (None, "closure_reported")],
+            ("Reported closed", 1),
+        ),
+        (
+            [(START, "closure_reported"), (START, "closure_reported")],
+            ("Reported closed", 1),
+        ),
+        ([(LATER, "raised"), (START, "closure_reported")], ("Reported open", 0)),
+        ([(LATER, "closure_reported"), (START, "raised")], ("Reported closed", 1)),
+        (
+            [
+                (START, "raised"),
+                (START, "closure_reported"),
+                (LATER, "correction_reported"),
+            ],
+            ("Correction reported", 0),
+        ),
+    ],
+)
+def test_finding_chronology(
+    local: LocalInputs, events: list[tuple[str | None, str]], expected: tuple[str, int]
+) -> None:
+    for index, (start, state) in enumerate(events):
+        finding_run(local, f"run-{index}", start, state)
+    local.write_manifest()
+    assert finding_result(render(load_snapshot(local.manifest))) == expected
+
+
+def test_finding_states_are_independent(local: LocalInputs) -> None:
+    finding_run(local, "a", START, "raised", other="closure_reported")
+    finding_run(local, "b", START, "closure_reported", other="carried_forward")
+    local.write_manifest()
+    html = render(load_snapshot(local.manifest))
+    assert finding_result(html) == ("Unknown", 1)
+    assert finding_result(html, "OTHER") == ("Reported closed", 1)
+    assert "Closure carried forward" in html
+
+
 def test_static_returns_for_shared_run(local: LocalInputs) -> None:
     local.record(
         "shared.json",

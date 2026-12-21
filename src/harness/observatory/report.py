@@ -5,7 +5,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from .models import Decision, FindingEvent, Run, Snapshot
+from .models import Decision, FindingEvent, FindingState, Run, Snapshot
 
 DECISION = {
     "go": "GO",
@@ -37,6 +37,7 @@ EVENT = {
     "correction_reported": "Correction reported",
     "closure_reported": "Reported closed",
     "carried_forward": "Closure carried forward",
+    "unknown": "Unknown",
 }
 VERIFICATION = {
     "unverified": "Verification unconfirmed",
@@ -162,18 +163,32 @@ def _run_rows(run: Run, anchors: dict[str, str], labels: dict[str, str]) -> str:
     </details>{return_links}</li>"""
 
 
-def _latest_state(events: list[FindingEvent]) -> FindingEvent:
-    return next(
-        (event for event in reversed(events) if event.state != "carried_forward"),
-        events[-1],
-    )
+def _current_state(events: list[FindingEvent], runs: dict[str, Run]) -> str:
+    dated: dict[datetime, set[FindingState]] = defaultdict(set)
+    undated: set[FindingState] = set()
+    for event in events:
+        if event.state == "carried_forward":
+            continue
+        start = runs[event.run_id].execution.start
+        if start is None:
+            undated.add(event.state)
+        else:
+            dated[start].add(event.state)
+
+    if not dated:
+        return "unknown"
+    # Any undated event could be later than the latest dated reports.
+    possible = dated[max(dated)] | undated
+    return next(iter(possible)) if len(possible) == 1 else "unknown"
 
 
 def _finding_rows(
-    events: list[FindingEvent], runs: dict[str, Run], anchors: dict[str, str]
+    events: list[FindingEvent],
+    state: str,
+    runs: dict[str, Run],
+    anchors: dict[str, str],
 ) -> str:
     first = events[0]
-    latest = _latest_state(events)
     severity = next(
         (event.severity for event in reversed(events) if event.severity), None
     )
@@ -196,7 +211,7 @@ def _finding_rows(
       <summary id="finding-{escape(first.id)}" tabindex="0">
         <span class="row-copy"><span class="eyebrow">{escape(first.id)} · {(severity or "Unknown severity").capitalize()}</span>
           <strong>{escape(first.summary)}</strong></span>
-        <span class="row-result state {latest.state}">{EVENT[latest.state]}</span>
+        <span class="row-result state {state}">{EVENT[state]}</span>
       </summary>
       <ol class="history">{"".join(history)}</ol>
     </details></li>"""
@@ -251,10 +266,8 @@ def render(snapshot: Snapshot) -> str:
         }
     )
     decisions = Counter(run.outcome.recommendation for run in runs.values())
-    closed = sum(
-        _latest_state(events).state == "closure_reported"
-        for events in findings.values()
-    )
+    states = {ident: _current_state(events, runs) for ident, events in findings.items()}
+    closed = sum(state == "closure_reported" for state in states.values())
     commands = sum(run.coverage.commands or 0 for run in runs.values())
     referenced = sum(run.coverage.commands_with_reference or 0 for run in runs.values())
     command_sources = sum(run.coverage.commands is not None for run in runs.values())
@@ -286,7 +299,8 @@ def render(snapshot: Snapshot) -> str:
     )
     run_rows = "".join(_run_rows(run, anchors, labels) for run in runs.values())
     finding_rows = "".join(
-        _finding_rows(events, runs, anchors) for events in findings.values()
+        _finding_rows(events, states[ident], runs, anchors)
+        for ident, events in findings.items()
     )
     finding_body = (
         f'<ul class="rows">{finding_rows}</ul>'
