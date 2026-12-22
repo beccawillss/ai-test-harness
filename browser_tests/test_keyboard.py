@@ -67,6 +67,7 @@ def check_stroke(page, info):
             < (image.width if vertical else image.height)
         ]
         painted = 0
+        side_contrasts = 0
         for i in range(1, samples + 1):
             pos = floor(start + (end - start) * (i / (samples + 1)))
 
@@ -87,12 +88,19 @@ def check_stroke(page, info):
                 surface = image.getpixel((point, pos) if vertical else (pos, point))
                 a, b = sorted([luminance(stroke), luminance(surface)])
                 if (b + 0.05) / (a + 0.05) >= 3:
-                    contrasts += 1
+                    side_contrasts += 1
                     break
         # A nearby glyph or a border can intersect isolated samples.
         assert painted >= samples - 2, (
             f"focus paint {side}: {painted}/{samples}, {info}"
         )
+        contrasts += side_contrasts
+        # The page and selected icon can both be pale. Check each rail edge
+        # separately so the top and bottom cannot mask low-contrast sides.
+        if info["rail"]:
+            assert side_contrasts >= samples - 2, (
+                f"rail focus contrast {side}: {side_contrasts}/{samples} at 3:1"
+            )
     # At least two thirds of the sampled perimeter must stand out at
     # 3:1. An inset stroke may border the icon on one side and the page
     # on the other. Still require actual paint on every edge above.
@@ -141,7 +149,8 @@ def focused(page, selector):
                                      t.left-r.left, r.right-t.right) + offset;
             }
             return {active: active.id || active.hash || active.tagName,
-                    matched: active.matches(selector), rect: r.toJSON(), clearance,
+                    matched: active.matches(selector), rail: active.matches('nav a'),
+                    rect: r.toJSON(), clearance,
                     clip, width, edge, opacity, rgb:[red,green,blue],
                     outline: active.matches(':focus-visible') && width >= 2 &&
                              s.outlineStyle !== 'none',
@@ -187,8 +196,12 @@ def jump(page, target):
         ("evidence", "Evidence"),
     ],
 )
-def test_rail(page, workflow, target, name):
-    open_report(page, workflow, 390, 844, 200, "dark")
+@pytest.mark.parametrize(
+    "width,theme",
+    [pytest.param(390, "dark", id=pytest.HIDDEN_PARAM), (320, "light"), (320, "dark")],
+)
+def test_rail(page, workflow, target, name, width, theme):
+    open_report(page, workflow, width, 844, 200, theme)
     link = page.get_by_role("navigation").get_by_role("link", name=name, exact=True)
     assert link.is_visible()
     assert link.locator("svg").is_visible()
