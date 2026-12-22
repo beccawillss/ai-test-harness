@@ -1,0 +1,72 @@
+name: Observatory browser regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &browser_paths
+      - 'src/harness/observatory/**'
+      - 'src/harness/__init__.py'
+      - 'browser_tests/**'
+      - 'tests/test_observatory.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.python-version'
+      - '.github/workflows/observatory-browser.yml'
+  push:
+    branches: [main]
+    paths: *browser_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: observatory-browser-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  browser:
+    name: Offline dashboard (${{ matrix.engine }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ${{ fromJSON(github.event_name == 'pull_request' && '["chromium"]' || '["chromium","firefox","webkit"]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.25'
+          checksum: 1db18b5e76fa645a7f3865773139bdec8e2d46adbdbb35e7410b34fa8015ccd2
+          enable-cache: false
+
+      - name: Install locked browser group
+        run: |
+          uv sync --locked --no-install-project
+          UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project browser_tests --locked --only-group browser --inexact
+          .venv/bin/python --version
+          .venv/bin/ruff check browser_tests
+
+      - name: Install engine and system dependencies
+        run: .venv/bin/python -m playwright install --with-deps "${{ matrix.engine }}"
+
+      - name: Test synthetic local files offline
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src OBS_BROWSER="${{ matrix.engine }}" \
+            .venv/bin/python -m browser_tests.diagnostics
+
+      - name: Keep synthetic failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: observatory-${{ matrix.engine }}
+          path: reports/browser/ci/pytest.log
+          if-no-files-found: warn
+          retention-days: 7
