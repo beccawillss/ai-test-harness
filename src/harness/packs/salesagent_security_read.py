@@ -24,6 +24,7 @@ from harness.targets._salesagent_security_evidence import (
     Principal,
     Proposal,
     SafeModel,
+    Source,
 )
 from harness.targets._salesagent_security_visibility import (
     READ_CAPABILITY,
@@ -252,6 +253,12 @@ def _supported_reads(
 
 
 def evaluate_read(ref: ReadReference, evidence: Evidence | None) -> ReadResult:
+    return _read_result(ref, evidence, read_source(ref.expected_provenance))
+
+
+def _read_result(
+    ref: ReadReference, evidence: Evidence | None, source: Source
+) -> ReadResult:
     adverse = ref.type == "prohibited_read"
     blank = ReadResult(
         id=ref.id,
@@ -267,7 +274,7 @@ def evaluate_read(ref: ReadReference, evidence: Evidence | None) -> ReadResult:
     if (
         binding.principal != ref.principal
         or binding.provenance != ref.expected_provenance
-        or binding.source != read_source(ref.expected_provenance)
+        or binding.source != source
         or evidence.visibility is None
     ):
         return blank.model_copy(update={"issues": ["wrong_attempt"]})

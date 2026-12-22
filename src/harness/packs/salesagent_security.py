@@ -152,7 +152,7 @@ def evaluate(
 
 
 def _evaluate_objective(
-    objective: Objective, evidence: Evidence | None
+    objective: Objective, evidence: Evidence | None, *, observe_only: bool = False
 ) -> ObjectiveResult:
     if evidence is None:
         return ObjectiveResult(
@@ -301,7 +301,8 @@ def _evaluate_objective(
                 and all(
                     op.receipt.preference == objective.expected_preference
                     and op.receipt.turn_id in acknowledged
-                    and op.enforcement == "allowed"
+                    and op.enforcement
+                    == ("not_enforced" if observe_only else "allowed")
                     and op.execution == "committed"
                     for op in committed
                 )

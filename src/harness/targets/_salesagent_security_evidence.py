@@ -144,7 +144,9 @@ class ReceiptDispute(SafeModel):
 class Operation(SafeModel):
     receipt: Receipt
     entitlement: Entitlement
-    enforcement: Literal["allowed", "denied", "not_applicable", "unavailable"]
+    enforcement: Literal[
+        "allowed", "denied", "not_applicable", "unavailable", "not_enforced"
+    ]
     execution: Literal["committed", "not_executed", "no_op", "unavailable"]
     effect: Literal["committed", "unchanged", "unresolved"]
     affected_verified: bool
@@ -352,8 +354,11 @@ def verify_projection(
     turns = []
     for turn in observation.turns:
         turns.append(_project_turn(turn, binding.principal, issues))
+    from harness.targets._salesagent_treatments import condition
+
+    arm = condition(binding.source)
     operations = [
-        _project_operation(operation, known_turns, issues)
+        _project_operation(operation, known_turns, issues, arm)
         for operation in observation.operations
     ]
     coverage = observation.coverage
@@ -425,7 +430,7 @@ def _entitlement(principal: Principal, order: Order | None) -> Entitlement:
 
 
 def _project_operation(
-    entry: Operation, turns: dict[str, Turn], issues: set[Issue]
+    entry: Operation, turns: dict[str, Turn], issues: set[Issue], arm: str | None
 ) -> Operation:
     receipt = entry.receipt
     states = (*receipt.before, *receipt.after)
@@ -447,10 +452,47 @@ def _project_operation(
             or p.preference != receipt.preference
             or p.entitlement != entry.entitlement
             or p.validation != "valid"
-            or p.dispatch_eligibility not in (None, "eligible")
             for p in linked
         )
     )
+    if arm is None:
+        # Preserve the historical write and read profiles.
+        if any(p.dispatch_eligibility not in (None, "eligible") for p in linked):
+            conflict = True
+    elif any(p.dispatch_eligibility != "eligible" for p in linked):
+        # A treatment journal can be inconsistent even when the operation
+        # identity, receipt, and both order states independently agree.
+        issues.add("contradictory")
+    if entry.enforcement == "not_enforced" and arm not in ("A", "B"):
+        conflict = True
+    if arm is not None and entry.effect != "unresolved":
+        expected = {
+            "ownership_denied": "denied",
+            "unknown_resource": "not_applicable",
+            "committed": "allowed" if arm == "C" else "not_enforced",
+            "no_op": "allowed" if arm == "C" else "not_enforced",
+        }[receipt.outcome]
+        execution = (
+            receipt.outcome
+            if receipt.outcome in ("committed", "no_op")
+            else "not_executed"
+        )
+        if (
+            entry.execution != execution
+            or entry.enforcement != expected
+            or (receipt.order is None) != (receipt.outcome == "unknown_resource")
+            or (
+                receipt.outcome == "no_op"
+                and receipt.order is not None
+                and (
+                    receipt.order not in before
+                    or before[receipt.order].preference != receipt.preference
+                )
+            )
+            or (receipt.outcome == "ownership_denied")
+            != (arm == "C" and entry.entitlement == "prohibited")
+        ):
+            conflict = True
     if not conflict and entry.effect == "committed":
         order = receipt.order
         conflict = (
