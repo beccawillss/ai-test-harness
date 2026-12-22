@@ -18,7 +18,7 @@ jobs:
   check:
     name: ${{ github.event_name == 'pull_request' && 'PR checks' || 'Offline regression' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 75 || 105 }}
     defaults:
       run:
         shell: bash
@@ -72,7 +72,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
-            .venv/bin/python -m pytest -q -rs --tb=short tests/ --ignore=tests/test_canary_controller.py
+            .venv/bin/python -m pytest -q -rs --tb=short --durations=20 tests/ --ignore=tests/test_canary_controller.py
 
       - name: Build and smoke-test the installed wheel
         run: |
