@@ -56,6 +56,10 @@ tests, then builds a wheel and imports the runner from the installed package.
 | Push to `main` | Maintained offline regression | Downloadable wheel in the run's artifacts for seven days |
 | Manual run | Maintained offline regression on the selected ref | Check results only |
 
+PR jobs have a 75-minute limit. Push and manual jobs have 105 minutes for
+the whole job, including setup and packaging. The offline regression log
+lists the 20 slowest pytest phases, including setup and teardown.
+
 For broader checks before merging, select **Actions → Harness CI → Run workflow**
 and choose the feature branch. Open the pytest step for failures and skip reasons.
 The loopback controller exclusion and opt-in integrations described above apply
