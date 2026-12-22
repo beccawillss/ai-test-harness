@@ -116,3 +116,151 @@ retains the source of each status claim.
 Repeat imports of the same manifest and pinned inputs produce identical HTML.
 Validation errors identify the manifest field or input number. Failed imports
 preserve an existing report at the output path.
+
+## Browser regression tests
+
+Ordinary pytest discovery starts in `tests/`. The separate
+[`browser_tests/`](../browser_tests/) suite uses the optional `browser` group.
+From a fresh checkout with uv, install the locked dependencies and Chromium,
+then check discovery and run the focused suite.
+
+```sh
+uv sync --locked --no-install-project
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project browser_tests --locked --only-group browser --inexact
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.venv/browsers"
+.venv/bin/python -m playwright install chromium
+PYTHONPATH=src .venv/bin/python -m pytest --collect-only -q browser_tests
+PYTHONPATH=src .venv/bin/python -m pytest -q -s browser_tests
+```
+
+The canary verifier checks every registry package in the root lock. The
+browser group therefore has its own `browser_tests/uv.lock`. The second
+sync installs that group into the same checkout environment. Its
+`--inexact` flag preserves the ordinary locked dependencies.
+
+Keep the export in the same shell for installation and testing. On Linux
+use `install --with-deps` if system libraries are missing. Installation can
+require downloads. Discovery launches the selected engine and fails if it
+is unavailable. An empty selection also returns a nonzero status.
+
+For all three engines, continue in that shell.
+
+```sh
+.venv/bin/python -m playwright install firefox webkit
+(
+  set -e
+  for engine in chromium firefox webkit; do
+    OBS_BROWSER="$engine" PYTHONPATH=src .venv/bin/python -m pytest -q -s browser_tests
+  done
+)
+```
+
+To qualify the assertions separately, run the explicit module in Chromium.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -q -s browser_tests/qualify.py
+```
+
+Each control checks the clean report, changes one behaviour in a disposable
+HTML copy, requires a specific assertion failure and checks the original
+again. The controls cover segment height, missing stripes, a false solid
+segment, a duplicate run number, clipping of finding text and the chart,
+focus clearance, opacity, obstruction, contrast, clipping and a wrong return
+link. They also hide run labels and make a command value transparent.
+A separate probe runs the CI command in disposable checkouts with nested
+assertions, browser errors, chained exceptions and a path on the page. It
+checks exit statuses, console output and the entire diagnostic directory.
+It also checks that local capture errors preserve the primary failure.
+Qualification stays outside routine discovery.
+
+### Maintaining the browser lock
+
+Change browser requirements in `browser_tests/pyproject.toml`. Refresh
+with `uv lock --project browser_tests` (use `--upgrade-package playwright`
+for a targeted Playwright refresh within the allowed range). Review that
+project and its lock together, including transitive changes. Leave the root
+lock, root dependencies and canary verifier unchanged. From the checkout root
+run the following checks.
+
+```sh
+uv lock --check
+uv lock --project browser_tests --check
+uv sync --locked --no-install-project
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project browser_tests --locked --only-group browser --inexact
+uv pip check
+PYTHONPATH=src .venv/bin/python -m pytest -q \
+  tests/test_canary_runtime_v3.py::test_dependency_check_matches_selected_harness_lock_only \
+  tests/test_canary_runtime_v3.py::test_dependency_lock_installed_versions
+```
+
+Reinstall all three engines using the same browser path and updated
+Playwright. Repeat discovery, the three-engine loop and Chromium
+qualification above. Check the browser workflow and installed wheel for
+isolation. Restore the ordinary environment with
+`uv sync --locked --no-install-project` and repeat the canary checks.
+
+### Coverage and investigation
+
+[Observatory browser regression](../.github/workflows/observatory-browser.yml)
+runs Chromium on relevant pull requests into main. Pushes to main and manual
+runs cover Chromium, Firefox and Playwright WebKit. Path filters on pull
+requests and pushes cover the Observatory, harness package initialization,
+its Python test module, browser tests and fixtures, dependency and Python
+configuration, and this browser workflow. Harness CI runs independently.
+
+The tests import synthetic records and open the generated HTML using local
+file URLs. Page scripts and networking are disabled. Playwright reads layout
+and text ranges, sends native keys and samples chart pixels. The suite allows
+one CSS pixel for track rounding and two one-degree samples at the donut
+boundaries. On each bar it samples three central lines, leaving two pixels
+at segment edges for crop rounding and antialiasing. It checks visible
+numbers, counts, named links and dated run destinations together. Text
+ranges must fit clipping ancestors. Scrollable lists may extend below
+their scrollport until focused.
+
+The bar check reuses a capture of each chart link. A second capture hides
+only the run number and command value without changing layout. Pixels in
+each non-space character range must contrast with the underlying surface
+by at least 3:1 on several rows for letters and digits, or one row for
+punctuation. This checks for missing paint without a fixed font baseline.
+Exact text, accessible names and destinations are checked separately.
+
+Keyboard checks sample all four sides of the rendered stroke, including
+effective opacity and contrast against adjacent pixels. They require paint
+at 18 of 20 positions on each edge and at least 3:1 contrast at two thirds
+of the combined samples. A rail icon or neighbouring bar can occupy one
+side of a stroke. On narrow light layouts, parts of the inset rail outline
+touch light colours on both sides. These samples are a regression check,
+not a conformance audit.
+
+The suite checks phone, tablet and desktop layouts with light and dark
+appearances. Root text at 200% exercises reflow. Actual browser zoom, native
+Safari, VoiceOver and physical devices still need separate verification.
+
+Start with the failing engine and parameter ID in the pytest log. Rerun with
+`OBS_BROWSER=firefox PYTHONPATH=src .venv/bin/python -m pytest -vs browser_tests -k shared_return`
+for the Firefox return journey, for example. Compare measured bounds, focus
+and the failure screenshot in `reports/browser/failure-*/`. Treat raw local
+pytest output as private. Use only synthetic inputs.
+
+CI runs `PYTHONPATH=src .venv/bin/python -m browser_tests.diagnostics`
+with the selected `OBS_BROWSER`. In a fresh checkout it creates
+`reports/browser/ci/` and returns the pytest exit status. It records engine,
+test identity, duration on successful calls, failure phase, category and
+known source locations when available. Unrecognized case names or parameter
+IDs have opaque identifiers. Rerun the named test locally, or the full
+browser suite if only an opaque ID is available.
+
+Only `reports/browser/ci/pytest.log` is printed by the launcher and eligible
+for seven-day failure retention. The hosted run never saves diagnostic
+screenshots. Exception messages, rendered content, traces and raw pytest
+streams stay out of the shared log. Use a fresh checkout for each CI
+reproduction. Local failure screenshots and raw pytest output can contain
+private paths and must stay private.
+
+Explicit return must restore visible focus on the expanded finding. Native
+Back is recorded separately with `-s`. The corrected WebKit journey checks
+visible focus after Back at 320, 368, 369 and 390 by 844 CSS pixels with
+200% root text in both appearances. OBS-05 still applies. Firefox may restore
+body focus and WebKit can leave the summary off-screen at 320 by 568.
+Use the matching **Return to** link for deterministic navigation.
