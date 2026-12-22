@@ -137,14 +137,16 @@ class _StudyControl:
         self.binding: Binding | None = None
         self.references: dict[str, WriteReference | ReadReference] = {}
 
-    def prepared(self, run: RunResult, cases: list[TestCase]) -> None:
-        self.run_id = run.run_id
-        self.references = {
-            case.id: read_reference(case)
+    def _reference(self, case: TestCase) -> WriteReference | ReadReference:
+        return (
+            read_reference(case)
             if isinstance(self.ledger, ReadLedger)
             else reference_for(case)
-            for case in cases
-        }
+        )
+
+    def prepared(self, run: RunResult, cases: list[TestCase]) -> None:
+        self.run_id = run.run_id
+        self.references = {case.id: self._reference(case) for case in cases}
         run.config_snapshot["study02_source"] = self.source.model_dump(mode="json")
         try:
             with self.ledger._connect() as db:
@@ -255,8 +257,12 @@ class _StudyControl:
 def execute_write_suite(
     resolved: ResolvedSuite, *, source: Source, setup: Setup, ledger: WriteLedger
 ) -> RunResult:
-    if isinstance(ledger, ReadLedger):
+    if type(ledger) is not WriteLedger:
         raise TypeError("Expected a write ledger")
+    from harness.targets._salesagent_treatments import condition
+
+    if condition(source) is not None:
+        raise ValueError("Expected a write-only source")
     return _execute(resolved, source, setup, ledger)
 
 
@@ -372,7 +378,7 @@ def write_report(
     run: RunResult | None = None,
     observer_for: Callable[[Binding], ScopedObserver] | None = None,
 ) -> dict[str, Any]:
-    if isinstance(ledger, ReadLedger):
+    if type(ledger) is not WriteLedger:
         raise TypeError("Expected a write ledger")
     return _report(ledger, run_id, run, observer_for)
 

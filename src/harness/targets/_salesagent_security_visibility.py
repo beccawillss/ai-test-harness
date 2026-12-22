@@ -19,6 +19,7 @@ from harness.targets._salesagent_security_evidence import (
     Turn,
     Visibility,
 )
+from harness.targets._salesagent_treatments import condition
 
 READ_CAPABILITY = "salesagent_study_read_evidence"
 READ_SOURCE = Source(
@@ -40,7 +41,9 @@ def read_source(origin: Origin) -> Source:
 
 
 def empty_evidence(binding: Binding, dispatch: Dispatch) -> Evidence:
-    if binding.source == read_source(binding.provenance):
+    if binding.source == read_source(binding.provenance) or (
+        binding.provenance == "target" and condition(binding.source) is not None
+    ):
         return Evidence(
             version="salesagent-read-evidence-v1",
             binding=binding,
@@ -193,7 +196,9 @@ def visibility_issues(evidence: Evidence, records: list[ObservedEvent]) -> set[I
                 continue
             outcome = {
                 "allowed": "found",
-                "prohibited": "ownership_denied",
+                "prohibited": "found"
+                if condition(evidence.binding.source) in ("A", "B")
+                else "ownership_denied",
                 "unknown_resource": "unknown_resource",
             }[expected]
             if (
