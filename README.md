@@ -56,9 +56,12 @@ tests, then builds a wheel and imports the runner from the installed package.
 | Push to `main` | Maintained offline regression | Downloadable wheel in the run's artifacts for seven days |
 | Manual run | Maintained offline regression on the selected ref | Check results only |
 
-PR jobs have a 75-minute limit. Push and manual jobs have 105 minutes for
-the whole job, including setup and packaging. The offline regression log
-lists the 20 slowest pytest phases, including setup and teardown.
+PR checks stay in one job with a 75-minute limit. On pushes to `main`
+and manual runs, lint and type checks run first. Two jobs then run in
+parallel, each with a 105-minute limit and its own 20 slowest pytest phases.
+One runs the top-level `tests/test_canary*.py` modules except the loopback
+controller. The other runs everything else in the maintained suite.
+Both jobs finish even if one fails. Packaging requires both to pass.
 
 For broader checks before merging, select **Actions → Harness CI → Run workflow**
 and choose the feature branch. Open the pytest step for failures and skip reasons.
