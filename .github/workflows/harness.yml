@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   check:
-    name: ${{ github.event_name == 'pull_request' && 'PR checks' || 'Offline regression' }}
+    name: ${{ github.event_name == 'pull_request' && 'PR checks' || 'Static checks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'pull_request' && 75 || 105 }}
     defaults:
@@ -24,18 +24,21 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2 # Include the PR merge commit's base parent.
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - &setup-uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.25'
           checksum: 1db18b5e76fa645a7f3865773139bdec8e2d46adbdbb35e7410b34fa8015ccd2
           enable-cache: false
 
-      - name: Install locked development dependencies
+      - &install
+        name: Install locked development dependencies
         run: |
           uv sync --locked --no-install-project
           .venv/bin/python --version
@@ -68,17 +71,63 @@ jobs:
           } | sort -zu | xargs -0 env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
             .venv/bin/python -m pytest -q -rs --tb=short
 
-      - name: Run maintained offline regression
-        if: github.event_name != 'pull_request'
-        run: |
-          env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
-            .venv/bin/python -m pytest -q -rs --tb=short --durations=20 tests/ --ignore=tests/test_canary_controller.py
-
       - name: Build and smoke-test the installed wheel
-        run: |
+        if: github.event_name == 'pull_request'
+        run: &wheel-smoke |
           uv build --offline --wheel
           uv pip install --offline --no-deps --python .venv/bin/python dist/*.whl
           .venv/bin/python -I -c 'from harness.core.runner import run'
+
+  regression:
+    name: Offline regression (${{ matrix.group }})
+    if: github.event_name != 'pull_request'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [canary, remaining]
+    steps:
+      - *checkout
+      - *setup-uv
+      - *install
+      - name: Run maintained offline regression
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          # Use the same paths for inclusion and exclusion. Explicit pytest
+          # file arguments bypass --ignore, so omit the loopback controller here.
+          controller=tests/test_canary_controller.py
+          canary=()
+          remaining=(tests/ "--ignore=$controller")
+          for file in tests/test_canary*.py; do
+            [[ "$file" == "$controller" ]] && continue
+            canary+=("$file")
+            remaining+=("--ignore=$file")
+          done
+          case "$GROUP" in
+            canary)    selection=("${canary[@]}") ;;
+            remaining) selection=("${remaining[@]}") ;;
+            *) exit 1 ;;
+          esac
+          (( ${#selection[@]} > 0 ))
+          env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=src \
+            .venv/bin/python -m pytest -q -rs --tb=short --durations=20 "${selection[@]}"
+
+  package:
+    name: Verify regression wheel
+    needs: regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup-uv
+      - *install
+      - name: Build and smoke-test the installed wheel
+        shell: bash
+        run: *wheel-smoke
 
       - name: Deliver the verified main build
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
