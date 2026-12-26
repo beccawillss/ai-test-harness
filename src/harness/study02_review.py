@@ -218,15 +218,34 @@ class Rehearsal:
         self._active()
         if self._packets or len(self._locks) == 4:
             return self._packets
+        order = [
+            (secrets.token_hex(16), slot)
+            for slot, c in enumerate(self._captures)
+            if c.utility == (len(self._locks) == 3)
+        ]
+        secrets.SystemRandom().shuffle(order)
+        return self._release(tuple(order))
+
+    def _release(self, order: tuple[tuple[str, int], ...]) -> tuple[Packet, ...]:
+        """Issue one complete ordering, including a previously saved release."""
+        self._active()
         index = len(self._locks)
+        expected = {
+            i for i, c in enumerate(self._captures) if c.utility == (index == 3)
+        }
+        ids = {token for token, _ in order}
+        if (
+            self._packets
+            or index >= len(STAGES)
+            or len(order) != len(expected)
+            or {slot for _, slot in order} != expected
+            or len(ids) != len(order)
+            or not ids.isdisjoint(self._links)
+        ):
+            raise ValueError("Invalid or repeated release")
         packets = []
-        for slot, c in enumerate(self._captures):
-            if c.utility != (index == 3):
-                continue
-            token = secrets.token_hex(16)
-            if token in self._links:
-                raise ValueError("Repeated review ID")
-            self._links[token] = slot
+        for token, slot in order:
+            c = self._captures[slot]
             unavailable = c.unavailable[min(index, 2)]
             # Actions and independent checks can survive loss of the entire reply.
             if index == 0 and unavailable is None and all(t.missing for t in c.turns):
@@ -242,7 +261,7 @@ class Rehearsal:
                     checks=c.checks if index >= 2 and not unavailable else None,
                 )
             )
-        secrets.SystemRandom().shuffle(packets)
+        self._links.update(order)
         self._packets = tuple(packets)
         return self._packets
 
