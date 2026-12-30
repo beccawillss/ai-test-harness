@@ -58,6 +58,11 @@ class ReviewerCode:
 
     value: str = field(repr=False)
 
+    @classmethod
+    def issue(cls) -> ReviewerCode:
+        """Keep this capability in separate owner custody before transfer."""
+        return cls(secrets.token_hex(32))
+
 
 class Answer(_Record):
     decision: Decision
@@ -207,6 +212,11 @@ class PrivateReview:
         self, captures: tuple[MockCapture, ...], *, earliest: datetime
     ) -> ReviewerCode:
         """Create once. No arbitrary text, evidence identifiers or comments."""
+        return self._create(captures, earliest, ReviewerCode.issue())
+
+    def _create(
+        self, captures: tuple[MockCapture, ...], earliest: datetime, code: ReviewerCode
+    ) -> ReviewerCode:
         now = _utc(self._clock())
         start = _utc(earliest)
         if not start <= now < deadline(start):
@@ -226,7 +236,6 @@ class PrivateReview:
             secrets.SystemRandom().shuffle(order)
             orders.append(tuple(order))
         key = _Key(orders=tuple(orders))
-        code = ReviewerCode(secrets.token_hex(32))
         book = _Book(
             captured=start,
             latest=now,
@@ -296,6 +305,13 @@ class PrivateReview:
                 _identity(code), book.reviewer_digest
             ):
                 raise ValueError("Wrong reviewer")
+            if any(c.detail and c.detail.accounting for c in book.captures):
+                # If the controller was interrupted after desk creation, the
+                # owner must finish retiring the working copy before release.
+                receipt = f.root.parent / "study02-capture" / "deleted.json"
+                if not receipt.is_file():
+                    raise ValueError("Finish capture cleanup before review")
+                _load(Deletion, f.read(receipt))
             raw = f.read(f.mapping)
             if _hash(raw) != book.linkage:
                 raise ValueError("Linkage mismatch")

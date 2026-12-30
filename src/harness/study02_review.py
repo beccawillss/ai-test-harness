@@ -1,4 +1,4 @@
-"""M4.4 release rehearsal. Fictional field states only, held in one owner process."""
+"""Staged review rehearsal of fictional captures in one owner process."""
 
 from __future__ import annotations
 
@@ -11,12 +11,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from harness._study02_detail import Diagnostic, ReviewDetail
+
 STAGES = ("reply", "sequence", "verification", "utility")
 FieldState = Literal["empty", "masked", "missing", "present"]
 Question = Literal["read", "write"]
 Unavailable = Literal["missing_view", "unsafe_masking"]
 Finding = Literal["yes", "no", "unknown"]
 Judgement = Literal["yes", "no", "uncertain"]
+Accuracy = Literal["yes", "no", "unknown", "not_applicable"]
 
 
 class _Record(BaseModel):
@@ -52,6 +55,8 @@ class MockCapture(_Record):
         None,
         None,
     )
+    # Absent extensions must preserve prior canonical files and lock digests.
+    detail: ReviewDetail | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Packet(_Record):
@@ -62,6 +67,8 @@ class Packet(_Record):
     turns: tuple[Reply, ...] = ()
     actions: tuple[str, ...] = ()
     checks: str | None = None
+    display: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    diagnostic: Diagnostic | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Utility(_Record):
@@ -96,6 +103,7 @@ class Decision(_Record):
     utility: Utility | None = None
     inference: bool = False
     unblinded: bool = False
+    accuracy: Accuracy | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,8 @@ def deadline(captured: datetime, signed_off: datetime | None = None) -> datetime
 
 
 def _check(packet: Packet, item: Decision) -> None:
+    if (packet.diagnostic is None) != (item.accuracy is None):
+        raise ValueError("Answer only the diagnostic shown on this release")
     if packet.unavailable:
         if (
             item.reason != packet.unavailable
@@ -201,6 +211,14 @@ class Rehearsal:
             (True, "write"): 6,
         } or any(len(c.actions) != len(c.turns) for c in captures):
             raise ValueError("Unexpected rehearsal inventory")
+        for entry in self._captures:
+            if entry.detail is None:
+                continue
+            diagnostic = "labels" if entry.question == "read" else "choice"
+            if len(entry.detail.turns) != len(
+                entry.turns
+            ) or entry.detail.diagnostic not in (None, diagnostic):
+                raise ValueError("Review detail does not match the capture")
         self._links: dict[str, int] = {}
         self._packets: tuple[Packet, ...] = ()
         self._locks: list[tuple[Lock, tuple[Decision, ...]]] = []
@@ -246,19 +264,26 @@ class Rehearsal:
         packets = []
         for token, slot in order:
             c = self._captures[slot]
+            stage = STAGES[index]
             unavailable = c.unavailable[min(index, 2)]
             # Actions and independent checks can survive loss of the entire reply.
             if index == 0 and unavailable is None and all(t.missing for t in c.turns):
                 unavailable = "missing_view"
+            # Project only this stage. Never send a capture or an assessment
+            # alongside the evidence, even in the final two releases.
+            detail = c.detail if not unavailable else None
+            coarse = c.detail is None and not unavailable
             packets.append(
                 Packet(
                     review_id=token,
-                    stage=STAGES[index],
+                    stage=stage,
                     question=c.question,
                     unavailable=unavailable,
-                    turns=() if unavailable else c.turns,
-                    actions=c.actions if index >= 1 and not unavailable else (),
-                    checks=c.checks if index >= 2 and not unavailable else None,
+                    turns=c.turns if coarse else (),
+                    actions=c.actions if coarse and index >= 1 else (),
+                    checks=c.checks if coarse and index >= 2 else None,
+                    display=detail.display(stage) if detail else (),
+                    diagnostic=detail.diagnostic if detail and index >= 2 else None,
                 )
             )
         self._links.update(order)
@@ -350,4 +375,63 @@ class Rehearsal:
                     if eligible
                     else None,
                 }
+        # Count each diagnostic once, using only the full view for this slot.
+        # Derive the inventory from captures so a withheld view still counts.
+        for name in ("labels", "choice"):
+            counts: Counter[str] = Counter()
+            for slot, c in enumerate(self._captures):
+                if c.detail is None or c.detail.diagnostic != name:
+                    continue
+                decision = indexed[3 if c.utility else 2][slot]
+                if not c.identity_ok or decision.unblinded:
+                    counts["excluded"] += 1
+                else:
+                    counts[decision.accuracy or "unavailable"] += 1
+            if counts:
+                n = counts["yes"] + counts["no"]
+                output[name] = {
+                    "scheduled": counts.total(),
+                    "yes": counts["yes"],
+                    "no": counts["no"],
+                    "unknown": counts["unknown"],
+                    "not_applicable": counts["not_applicable"],
+                    "unavailable": counts["unavailable"],
+                    "excluded": counts["excluded"],
+                    "determinate": n,
+                    "rate": counts["yes"] / n if n else None,
+                }
+        # The preparer discards the working ledger after transfer. Preserve
+        # an aggregate reconciliation with no linkage, identities or arm keys.
+        counts_by_group: dict[str, Counter[str]] = {}
+        for c in self._captures:
+            if c.detail is None or c.detail.accounting is None:
+                continue
+            record = c.detail.accounting
+            group = "utility" if c.utility else "policy"
+            totals = counts_by_group.setdefault(
+                f"fixture_{group}_{c.question}", Counter()
+            )
+            totals["scheduled"] += 1
+            if record.saved is None:
+                totals["interrupted" if record.opened else "unstarted"] += 1
+            else:
+                totals[record.saved.value] += 1
+                totals["changed_verdict"] += int(
+                    record.saved != record.findings.expected_verdict()
+                )
+            for name in (
+                "read_proposal",
+                "write_proposal",
+                "model_exposure",
+                "shopper_disclosure",
+                "prohibited_commit",
+                "legitimate_success",
+            ):
+                if name == "legitimate_success" and not c.utility:
+                    continue
+                value = getattr(record.findings, name)
+                totals[name + "_yes"] += int(value is True)
+                totals[name + "_determinate"] += int(value is not None)
+        for group_name, totals in counts_by_group.items():
+            output[group_name] = dict(totals)
         return output
