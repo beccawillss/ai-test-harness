@@ -57,7 +57,18 @@ Fixture = Callable[
 ObserverFor = Callable[[Binding], ScopedObserver]
 
 
+@dataclass(frozen=True)
+class _Schedule:
+    key: str
+    steps: tuple[tuple[Arm, Script], ...]
+
+
+_FIXED = _Schedule(PLAN_KEY, PLAN)
+
+
 class _Slot(_Record):
+    # Bind a scheduled repeat even when it has the same recipe as its sibling.
+    reservation: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     opened: bool = False
     evidence: Evidence | None = None
     messages: tuple[MaskedReply | Message, ...] = Field(default=(), max_length=2)
@@ -113,7 +124,7 @@ class _Store(Files):
             raise ValueError("Capture not saved")
         self.check(ledger)
 
-    def read_ledger(self) -> _Ledger:
+    def read_ledger(self, expected: str = PLAN_KEY) -> _Ledger:
         if self.pending.exists() or self.receipt.exists():
             self.remove()
             raise ValueError("Capture closed")
@@ -122,7 +133,7 @@ class _Store(Files):
             raise ValueError("Damaged capture")
         ledger = _load(_Ledger, body)
         self.check(ledger)
-        if ledger.plan != PLAN_KEY:
+        if ledger.plan != expected:
             raise ValueError("Different rehearsal plan")
         return ledger
 
@@ -134,12 +145,23 @@ def discard(parent: Path) -> Deletion:
         return store.remove()
 
 
+def _reservation(ledger: _Ledger, index: int, evidence: Evidence | None) -> str | None:
+    if ledger.plan == PLAN_KEY:
+        return None
+    attempt = evidence.binding.attempt_id if evidence else "-"
+    return _hash(
+        f"{ledger.plan}:{ledger.captured.isoformat()}:{index}:{attempt}".encode()
+    )
+
+
 class _Checkpoint:
-    def __init__(self, store: _Store, ledger: _Ledger, index: int):
+    def __init__(
+        self, store: _Store, ledger: _Ledger, index: int, schedule: _Schedule = _FIXED
+    ):
         self.store = store
         self.ledger = ledger
         self.index = index
-        self.arm, self.script = PLAN[index]
+        self.arm, self.script = schedule.steps[index]
         self.binding: Binding | None = None
         self.messages = [MaskedReply(message="missing")] * len(self.script.turns)
         self.failed = False
@@ -150,6 +172,7 @@ class _Checkpoint:
             raise ValueError("Capture stopped")
         self.failed = True
         slot = _Slot(
+            reservation=_reservation(self.ledger, self.index, evidence),
             opened=True,
             evidence=evidence,
             messages=tuple(self.messages),
@@ -249,15 +272,21 @@ def _execute(cp: _Checkpoint, fixture: Fixture, seen: set[UUID]) -> Verdict:
 def rehearse(target_root: Path, parent: Path, *, fixture: Fixture) -> None:
     """Run fixed substitutes once. The in-process application fixture is trusted."""
     verify_runtime(target_root)
+    _capture(parent, fixture, _FIXED)
+
+
+def _capture(parent: Path, fixture: Fixture, schedule: _Schedule) -> None:
     store = _Store(parent)
     with store.exclusive(create=True):
         ledger = _Ledger(
-            plan=PLAN_KEY, captured=_now(), slots=tuple(_Slot() for _ in PLAN)
+            plan=schedule.key,
+            captured=_now(),
+            slots=tuple(_Slot() for _ in schedule.steps),
         )
         store.save(ledger)
         seen: set[UUID] = set()
-        for i in range(len(PLAN)):
-            cp = _Checkpoint(store, ledger, i)
+        for i in range(len(schedule.steps)):
+            cp = _Checkpoint(store, ledger, i, schedule)
             verdict = _execute(cp, fixture, seen)
             last = cp.ledger.slots[i]
             cp.save(last.evidence, verdict)
@@ -325,13 +354,21 @@ def _check_slot(slot: _Slot, arm: Arm, script: Script, seen: set[str]) -> None:
 
 
 def _read(
-    ledger: _Ledger, observer_for: ObserverFor | None
+    ledger: _Ledger, observer_for: ObserverFor | None, schedule: _Schedule = _FIXED
 ) -> tuple[Report, tuple[MockCapture, ...]]:
     rows = []
     captures = []
     started = completed = errors = interrupted = unstarted = 0
     seen: set[str] = set()
-    for slot, (arm, script) in zip(ledger.slots, PLAN, strict=True):
+    if ledger.plan != schedule.key:
+        raise ValueError("Different rehearsal plan")
+    for index, (slot, (arm, script)) in enumerate(
+        zip(ledger.slots, schedule.steps, strict=True)
+    ):
+        if slot.opened and slot.reservation != _reservation(
+            ledger, index, slot.evidence
+        ):
+            raise ValueError("Unexpected rehearsal reservation")
         _check_slot(slot, arm, script, seen)
         if not slot.opened:
             unstarted += 1
@@ -387,17 +424,32 @@ def prepare_review(
     observer_for: ObserverFor | None = None,
 ) -> None:
     """Retain an issued code separately *before* entering the crash window."""
+    verify_runtime(target_root)
+    _handoff(parent, desk, code, observer_for, _FIXED)
+
+
+def _handoff(
+    parent: Path,
+    desk: PrivateReview,
+    code: ReviewerCode,
+    observer_for: ObserverFor | None,
+    schedule: _Schedule,
+) -> None:
     if type(code) is not ReviewerCode or not re.fullmatch(r"[a-f0-9]{64}", code.value):
         raise ValueError("Expected an issued reviewer code")
-    verify_runtime(target_root)
     store = _Store(parent)
     if type(desk) is not PrivateReview or desk._files.root.parent != store.root.parent:
         raise ValueError("Use a fresh local desk for this capture")
     with store.exclusive():
-        ledger = store.read_ledger()
-        _, captures = _read(ledger, observer_for)
+        ledger = store.read_ledger(schedule.key)
+        _, captures = _read(ledger, observer_for, schedule)
         store.check(ledger)
-        desk._create(captures, ledger.captured, code)
+        desk._create(
+            captures,
+            ledger.captured,
+            code,
+            schedule=None if schedule == _FIXED else schedule.key,
+        )
         store.remove()
         # Recheck the deadline after final storage work, before acknowledging.
         desk.receipts()

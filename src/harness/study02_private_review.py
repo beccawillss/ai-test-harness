@@ -86,6 +86,9 @@ class Deletion(_Record):
 
 
 class _Key(_Record):
+    # Optional for earlier desks. Only the restricted map carries these seals.
+    schedule: _Digest | None = Field(default=None, exclude_if=lambda x: x is None)
+    inventory: _Digest | None = Field(default=None, exclude_if=lambda x: x is None)
     orders: tuple[_Order, ...] = Field(min_length=4, max_length=4)
 
 
@@ -112,6 +115,7 @@ class _Session:
     engine: Rehearsal
     now: datetime
     packets: tuple[Packet, ...] = ()
+    schedule: str | None = None
 
 
 def _snapshot(packets: tuple[Packet, ...], answers: tuple[Answer, ...]) -> str:
@@ -122,7 +126,15 @@ def _identity(code: ReviewerCode) -> str:
     return _hash(code.value.encode())
 
 
+def _inventory(schedule: str | None, captures: tuple[MockCapture, ...]) -> str | None:
+    if schedule is None:
+        return None
+    return _hash(b"\n".join([schedule.encode(), *(_dump(c) for c in captures)]))
+
+
 def _validate_key(key: _Key, book: _Book) -> None:
+    if key.inventory != _inventory(key.schedule, book.captures):
+        raise ValueError("Different review inventory")
     seen = set()
     for i, order in enumerate(key.orders):
         slots = {s for s, c in enumerate(book.captures) if c.utility == (i == 3)}
@@ -163,7 +175,7 @@ def _restore(book: _Book, key: _Key, now: datetime) -> _Session:
         raise ValueError("Invalid release")
     tick = now
     packets = engine._release(key.orders[index]) if index < 4 else ()
-    return _Session(book, engine, now, packets)
+    return _Session(book, engine, now, packets, key.schedule)
 
 
 class PrivateReview:
@@ -215,7 +227,12 @@ class PrivateReview:
         return self._create(captures, earliest, ReviewerCode.issue())
 
     def _create(
-        self, captures: tuple[MockCapture, ...], earliest: datetime, code: ReviewerCode
+        self,
+        captures: tuple[MockCapture, ...],
+        earliest: datetime,
+        code: ReviewerCode,
+        *,
+        schedule: str | None = None,
     ) -> ReviewerCode:
         now = _utc(self._clock())
         start = _utc(earliest)
@@ -235,7 +252,11 @@ class PrivateReview:
             ]
             secrets.SystemRandom().shuffle(order)
             orders.append(tuple(order))
-        key = _Key(orders=tuple(orders))
+        key = _Key(
+            orders=tuple(orders),
+            schedule=schedule,
+            inventory=_inventory(schedule, clean),
+        )
         book = _Book(
             captured=start,
             latest=now,
