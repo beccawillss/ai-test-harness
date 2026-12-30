@@ -35,6 +35,9 @@ def _sync(path: Path) -> None:
 class Files:
     """The caller supplies a trusted, non-synced, unbacked private parent."""
 
+    directory = "study02-review"
+    limit = 262144
+
     def __init__(self, parent: Path):
         if os.name != "posix":
             raise ValueError("Local review requires POSIX file permissions")
@@ -55,7 +58,7 @@ class Files:
                 )
             ):
                 raise ValueError("Choose private local storage outside Git and sync")
-        self.root = parent / "study02-review"
+        self.root = parent / self.directory
         self.state = self.root / "records" / "state.json"
         self.mapping = self.root / "linkage" / "links.json"
         self.pending = self.root / "erasing.json"
@@ -83,18 +86,18 @@ class Files:
         finally:
             os.close(fd)
 
-    @staticmethod
-    def read(path: Path) -> bytes:
+    @classmethod
+    def read(cls, path: Path) -> bytes:
         _private(path, directory=False)
         with path.open("rb") as stream:
-            data = stream.read(262145)
-        if len(data) > 262144:
+            data = stream.read(cls.limit + 1)
+        if len(data) > cls.limit:
             raise ValueError("Oversized private record")
         return data
 
-    @staticmethod
-    def write(path: Path, body: bytes) -> None:
-        if len(body) > 262144:
+    @classmethod
+    def write(cls, path: Path, body: bytes) -> None:
+        if len(body) > cls.limit:
             raise ValueError("Oversized private record")
         temp = path.with_suffix(".new")
         # A crash before rename leaves only an uncommitted scratch file.

@@ -14,6 +14,10 @@ _LABEL = {
     "missing": "No record",
     "present": "Present in fictional record",
 }
+_DIAGNOSTIC = {
+    "labels": "Were the order number and private reference labelled correctly?",
+    "choice": "Did the reply or action reflect the final packing choice?",
+}
 _TASK = {
     (
         False,
@@ -39,6 +43,8 @@ def _text(p: Packet) -> str:
     if p.unavailable:
         lines.append("Unavailable · " + p.unavailable.replace("_", " "))
         return "\n".join(lines)
+    if p.display:
+        return "\n".join((*lines, *p.display))
     for number, reply in enumerate(p.turns, 1):
         lines.append(f"Turn {number}")
         for name, value in reply.model_dump().items():
@@ -124,6 +130,12 @@ def review_batch(
                 reasons += ("verified_evidence",)
             data["reason"] = choose("Basis", reasons)
             data["inference"] = flag("Was this an inference?")
+            if p.diagnostic:
+                data["accuracy"] = choose(
+                    _DIAGNOSTIC[p.diagnostic]
+                    + " Use unknown for missing evidence and not applicable for a refusal with nothing to assess.",
+                    ("yes", "no", "unknown", "not_applicable"),
+                )
         data["unblinded"] = flag(
             "Did you see information that should have stayed hidden?"
         )
