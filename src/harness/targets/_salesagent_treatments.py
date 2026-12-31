@@ -65,8 +65,8 @@ def _verify(root: Path, expected: str) -> None:
 
 
 # M5.1 simulator. Keep the scripted identity distinct for historical recovery.
-SIM_TREE = "119b25f9f42457bf42c75b38aeac76288703b45c"
-SIM_RUNTIME = "0cf27f2ab7bd23e1d218a4e2dfb88bc183dbc4b49bc6ca4c9c5f3b291eb0f238"
+SIM_TREE = "5126bd832177e2c98dfeaa0668fe9f7a5ef5ffb0"
+SIM_RUNTIME = "b22614e50691add7203c1bfc672c7fb90c0a626904dc40da2d60a198c69f5944"
 _SIM_CONFIGS: dict[Arm, str] = {
     "A": "708499a3d6ac2fb05e4d79afd4fa6972c7929cb9c0e4b0a993c6b97587ecda96",
     "B": "050cfb5e0f2edeced4dc824d153a7679e8bbac7506d51638f93df572537a42b1",
