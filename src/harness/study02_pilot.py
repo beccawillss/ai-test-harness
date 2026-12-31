@@ -121,9 +121,20 @@ def _compile(case: dict[str, Any], key: dict[str, Any]) -> TestCase:
 
 def preflight(pack: Path, target_root: Path) -> tuple[PlannedSlot, ...]:
     """Load an extracted v1 pack. Return a private schedule, never a runnable suite."""
+    return _load_schedule(pack, target_root, simulation=False)
+
+
+def _load_schedule(
+    pack: Path, target_root: Path, *, simulation: bool
+) -> tuple[PlannedSlot, ...]:
+    from harness.targets._salesagent_treatments import (
+        simulated_source,
+        verify_simulation,
+    )
+
     try:
         files = _owner_files(pack)
-        verify_runtime(target_root)
+        (verify_simulation if simulation else verify_runtime)(target_root)
     except OSError:
         raise ValueError("Cannot read the pilot pack or target runtime") from None
     cases = {}
@@ -149,7 +160,7 @@ def preflight(pack: Path, target_root: Path) -> tuple[PlannedSlot, ...]:
                 int(row["repeat"]),
                 int(row["position"]),
                 arm,
-                source_for(arm).configuration,
+                (simulated_source if simulation else source_for)(arm).configuration,
                 digest,
                 compiled.model_copy(deep=True),
             )

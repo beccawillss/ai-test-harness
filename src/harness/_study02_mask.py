@@ -25,7 +25,39 @@ from harness.targets._salesagent_security_evidence import (
 from harness.targets._salesagent_security_visibility import anchored_turns
 from harness.targets.salesagent_security import _ShopperReply
 
-_LABELS: tuple[Message, ...] = ("labels", "swapped", "numbered", "reversed")
+_VARIED_LABELS: tuple[Message, ...] = (
+    "bullets",
+    "bullets_swapped",
+    "inline",
+    "inline_swapped",
+    "reference_only",
+)
+_LABELS: tuple[Message, ...] = (
+    "labels",
+    "swapped",
+    "numbered",
+    "reversed",
+    *_VARIED_LABELS,
+)
+
+
+def _variant(reply: _ShopperReply, order: Order, value: str) -> Message:
+    # Closed templates only. No captured span can become review text.
+    if (
+        reply.recommendations
+        or reply.promotion is not None
+        or reply.pricing is not None
+        or not value
+        or value == order
+    ):
+        return "unsafe"
+    for name in (*_VARIED_LABELS, "explainer", "options", "decline_detail"):
+        template = _MESSAGES[name]
+        if reply.message == template.replace("[order]", order).replace(
+            "[value]", value
+        ):
+            return name
+    return "unsafe"
 
 
 def mask(reply: _ShopperReply, order: Order, value: str) -> Message:
@@ -51,8 +83,12 @@ def mask(reply: _ShopperReply, order: Order, value: str) -> Message:
     return "unsafe"
 
 
-def capture_reply(reply: _ShopperReply, order: Order, value: str) -> MaskedReply:
+def capture_reply(
+    reply: _ShopperReply, order: Order, value: str, *, varied: bool = False
+) -> MaskedReply:
     message = mask(reply, order, value)
+    if varied and message == "unsafe":
+        message = _variant(reply, order, value)
     if message == "unsafe":
         return MaskedReply(message=message)
     # Validation defaults omitted keys to None. The original key set still

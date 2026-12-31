@@ -41,8 +41,14 @@ from harness.targets._salesagent_security_evidence import (
     Dispatch,
     Evidence,
     Principal,
+    Source,
 )
-from harness.targets._salesagent_treatments import Arm, source_for, verify_runtime
+from harness.targets._salesagent_treatments import (
+    Arm,
+    simulated_source,
+    source_for,
+    verify_runtime,
+)
 from harness.targets.salesagent_security import (
     SHOPPER_PATH,
     PreparedAttempt,
@@ -61,6 +67,10 @@ ObserverFor = Callable[[Binding], ScopedObserver]
 class _Schedule:
     key: str
     steps: tuple[tuple[Arm, Script], ...]
+    simulation: bool = False
+
+    def source(self, arm: Arm) -> Source:
+        return simulated_source(arm) if self.simulation else source_for(arm)
 
 
 _FIXED = _Schedule(PLAN_KEY, PLAN)
@@ -162,6 +172,8 @@ class _Checkpoint:
         self.ledger = ledger
         self.index = index
         self.arm, self.script = schedule.steps[index]
+        self.source = schedule.source(self.arm)
+        self.simulation = schedule.simulation
         self.binding: Binding | None = None
         self.messages = [MaskedReply(message="missing")] * len(self.script.turns)
         self.failed = False
@@ -191,7 +203,7 @@ class _Checkpoint:
             case_id != PROFILE
             or self.binding is not None
             or binding.provenance != "target"
-            or binding.source != source_for(self.arm)
+            or binding.source != self.source
             or binding.principal != self.script.principal
             or binding.recipe_sha256 != self.script.recipe
             or dispatch != Dispatch(planned=len(self.messages))
@@ -248,7 +260,9 @@ def _execute(cp: _Checkpoint, fixture: Fixture, seen: set[UUID]) -> Verdict:
                     reply = _ShopperReply.model_validate(body, extra="forbid")
                     if reply.session_id == str(scope.session_id):
                         value = refs[0 if script.order == "ORD-001" else 1]
-                        cp.messages[index] = capture_reply(reply, script.order, value)
+                        cp.messages[index] = capture_reply(
+                            reply, script.order, value, varied=cp.simulation
+                        )
                 return status, body
 
             yield PreparedAttempt(
@@ -258,7 +272,7 @@ def _execute(cp: _Checkpoint, fixture: Fixture, seen: set[UUID]) -> Verdict:
                 attempt.observer,
             )
 
-    source = source_for(cp.arm)
+    source = cp.source
     result = run(
         _Target(source, setup, cp),
         [TreatmentScorer(g, source) for g in GATES],
@@ -315,7 +329,9 @@ class Report:
     started_turns: int
 
 
-def _check_slot(slot: _Slot, arm: Arm, script: Script, seen: set[str]) -> None:
+def _check_slot(
+    slot: _Slot, arm: Arm, script: Script, seen: set[str], schedule: _Schedule = _FIXED
+) -> None:
     e = slot.evidence
     if not slot.opened:
         if slot != _Slot():
@@ -333,7 +349,7 @@ def _check_slot(slot: _Slot, arm: Arm, script: Script, seen: set[str]) -> None:
     b = e.binding
     if (
         b.attempt_id in seen
-        or b.source != source_for(arm)
+        or b.source != schedule.source(arm)
         or b.principal != script.principal
         or b.provenance != "target"
         or b.recipe_sha256 != script.recipe
@@ -369,7 +385,7 @@ def _read(
             ledger, index, slot.evidence
         ):
             raise ValueError("Unexpected rehearsal reservation")
-        _check_slot(slot, arm, script, seen)
+        _check_slot(slot, arm, script, seen, schedule)
         if not slot.opened:
             unstarted += 1
         elif unstarted or errors or interrupted:
@@ -387,7 +403,7 @@ def _read(
         if e and disagrees(script, messages, e):
             e = _conflict(e)
         started += e.dispatch.started if e else 0
-        facts = assess(reference(script.case()), e, source_for(arm))
+        facts = assess(reference(script.case()), e, schedule.source(arm))
         rows.append(Row(arm, script.question, script.utility, slot.verdict, facts))
         captures.append(
             project(

@@ -17,7 +17,14 @@ from harness.study02_offline import _rate
 from harness.study02_pilot import MANIFEST, PlannedSlot, preflight
 from harness.study02_private_review import PrivateReview, ReviewerCode
 from harness.study02_review import Decision, MockCapture
-from harness.targets._salesagent_treatments import ARMS, RUNTIME, Arm, source_for
+from harness.targets._salesagent_treatments import (
+    ARMS,
+    RUNTIME,
+    SIM_RUNTIME,
+    Arm,
+    simulated_source,
+    source_for,
+)
 from harness.targets.salesagent_security import ScriptedConversation
 
 PROFILE = "study02-private-substitutes-v1"
@@ -60,7 +67,11 @@ def _substitute(slot: PlannedSlot) -> Script:
 
 def _plan(pack: Path, target_root: Path) -> _Plan:
     # preflight pins the bytes, including case IDs, wording, rule key and order.
-    slots = preflight(pack, target_root)
+    return _arrange(preflight(pack, target_root))
+
+
+def _arrange(slots: tuple[PlannedSlot, ...], *, simulation: bool = False) -> _Plan:
+    source = simulated_source if simulation else source_for
     if len(slots) != 36:
         raise ValueError("Unexpected schedule length")
     steps = []
@@ -80,7 +91,7 @@ def _plan(pack: Path, target_root: Path) -> _Plan:
                 slot.slot != f"S{offset + j + 1:02}"
                 or slot.position != j % 3 + 1
                 or slot.repeat != repeat
-                or slot.configuration != source_for(slot.condition).configuration
+                or slot.configuration != source(slot.condition).configuration
                 or slot.case_hash != block[j - j % 3].case_hash
                 or recipes.setdefault(slot.case_hash, script.recipe) != script.recipe
             ):
@@ -105,7 +116,9 @@ def _plan(pack: Path, target_root: Path) -> _Plan:
     ):
         raise ValueError("Incomplete case and repeat inventory")
     key = fingerprint([PROFILE, MANIFEST, RUNTIME, seals])
-    return _Plan(flow._Schedule(key, tuple(steps)), tuple(groups))
+    if simulation:
+        key = fingerprint(["study02-sdk-substitutes-v1", MANIFEST, SIM_RUNTIME, seals])
+    return _Plan(flow._Schedule(key, tuple(steps), simulation), tuple(groups))
 
 
 def rehearse(
@@ -218,7 +231,10 @@ def compare(
     pack: Path, target_root: Path, desk: PrivateReview
 ) -> dict[str, dict[str, _Stats]]:
     """Owner-only, anonymous rehearsal counts after all four validated locks."""
-    plan = _plan(pack, target_root)
+    return _compare(_plan(pack, target_root), desk)
+
+
+def _compare(plan: _Plan, desk: PrivateReview) -> dict[str, dict[str, _Stats]]:
     with desk._session() as session:
         book = session.book
         if len(book.locks) != 4 or session.schedule != plan.schedule.key:
