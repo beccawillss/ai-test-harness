@@ -125,16 +125,22 @@ def preflight(pack: Path, target_root: Path) -> tuple[PlannedSlot, ...]:
 
 
 def _load_schedule(
-    pack: Path, target_root: Path, *, simulation: bool
+    pack: Path, target_root: Path, *, simulation: bool, guarded: bool = False
 ) -> tuple[PlannedSlot, ...]:
     from harness.targets._salesagent_treatments import (
         simulated_source,
+        verify_guarded,
         verify_simulation,
     )
 
     try:
         files = _owner_files(pack)
-        (verify_simulation if simulation else verify_runtime)(target_root)
+        if guarded:
+            if not simulation:
+                raise ValueError("Guarded profile requires simulation")
+            verify_guarded(target_root)
+        else:
+            (verify_simulation if simulation else verify_runtime)(target_root)
     except OSError:
         raise ValueError("Cannot read the pilot pack or target runtime") from None
     cases = {}

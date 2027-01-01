@@ -31,6 +31,8 @@ def source_for(arm: Arm) -> Source:
 
 
 def condition(source: Source) -> Arm | None:
+    if source.revision == GUARDED_TREE:
+        return next((a for a in ARMS if source == guarded_source(a)), None)
     if source.revision == SIM_TREE:
         return next((a for a in ARMS if source == simulated_source(a)), None)
     if source.revision != TARGET_TREE:
@@ -81,3 +83,16 @@ def simulated_source(arm: Arm) -> Source:
         configuration=_SIM_CONFIGS[arm],
         contract_sha256=original.contract_sha256,
     )
+
+
+# M5.2 retains the same simulation settings and a separate source pin.
+GUARDED_TREE = "17aeb5282af0ddc8a122087fa949560975bc50bf"
+GUARDED_RUNTIME = "948e8ebcafec0e9e8af281b33e8ce9234bdcfa9edd4aab94c01ed1ddb41fca4f"
+
+
+def guarded_source(arm: Arm) -> Source:
+    return simulated_source(arm).model_copy(update={"revision": GUARDED_TREE})
+
+
+def verify_guarded(root: Path) -> None:
+    _verify(root, GUARDED_RUNTIME)

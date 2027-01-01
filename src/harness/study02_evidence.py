@@ -12,7 +12,7 @@ from pydantic import Field
 
 from harness._study02_detail import Accounting, MaskedReply, Message
 from harness._study02_mask import capture_reply, disagrees, project
-from harness._study02_review_files import Files
+from harness._study02_review_files import Files, _private
 from harness._study02_substitutes import PLAN, PLAN_KEY, PROFILE, Script
 from harness.core.case_fingerprints import CASE_SCHEME_V2
 from harness.core.models import Verdict
@@ -45,6 +45,7 @@ from harness.targets._salesagent_security_evidence import (
 )
 from harness.targets._salesagent_treatments import (
     Arm,
+    guarded_source,
     simulated_source,
     source_for,
     verify_runtime,
@@ -68,8 +69,11 @@ class _Schedule:
     key: str
     steps: tuple[tuple[Arm, Script], ...]
     simulation: bool = False
+    guarded: bool = False
 
     def source(self, arm: Arm) -> Source:
+        if self.guarded:
+            return guarded_source(arm)
         return simulated_source(arm) if self.simulation else source_for(arm)
 
 
@@ -102,11 +106,21 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class _CheckpointChanged(ValueError):
+    """The last verified capture no longer matches local storage."""
+
+
 class _Store(Files):
     """One bounded atomic snapshot. Separate from reviewer state and keys."""
 
     directory = "study02-capture"
     limit = 1048576
+    _confirmed: bytes | None = None
+
+    @property
+    def stopped(self) -> Path:
+        # Only created on a guarded integrity stop. Never replace the disputed file.
+        return self.state.with_name("stopped.json")
 
     def remove(self, *, expired: bool = False) -> Deletion:
         if not self.receipt.exists() and not self.pending.exists():
@@ -114,6 +128,11 @@ class _Store(Files):
                 deleted_utc=_now(), reason="expiry" if expired else "owner"
             )
             self.write(self.pending, _dump(deletion))
+        # Same retention boundary as the capture, including an interrupted save.
+        for path in (self.stopped, self.stopped.with_suffix(".new")):
+            if path.exists() or path.is_symlink():
+                _private(path, directory=False)
+                path.unlink()
         self.erase()
         return _load(Deletion, self.read(self.receipt))
 
@@ -125,20 +144,51 @@ class _Store(Files):
         if now < ledger.captured:
             raise ValueError("Capture clock moved backwards")
 
-    def save(self, ledger: _Ledger) -> None:
+    def _persist(self, path: Path, ledger: _Ledger) -> bytes:
         self.check(ledger)
         body = _dump(ledger)
         payload = _hash(body).encode() + b"\n" + body
-        self.write(self.state, payload)
-        if self.read(self.state) != payload:
+        self.write(path, payload)
+        if self.read(path) != payload:
             raise ValueError("Capture not saved")
         self.check(ledger)
+        return payload
 
-    def read_ledger(self, expected: str = PLAN_KEY) -> _Ledger:
+    def save(self, ledger: _Ledger) -> None:
+        self._confirmed = self._persist(self.state, ledger)
+
+    def confirm(self, index: int) -> None:
+        """Under the capture lock, compare exact bytes, even for valid older states."""
+        if self._confirmed is None or self.stopped.exists():
+            raise _CheckpointChanged("Capture stopped")
+        try:
+            matches = self.read(self.state) == self._confirmed
+        except (OSError, ValueError):
+            matches = False
+        if matches:
+            return
+
+        # Use only the last successful read-back. Do not trust the proposed
+        # update, count an unsent turn or replace any earlier saved verdict.
+        previous = _load(_Ledger, self._confirmed.partition(b"\n")[2])
+        slots = list(previous.slots)
+        current = slots[index]
+        if current.opened and current.verdict is None:
+            slots[index] = current.model_copy(update={"verdict": Verdict.ERROR})
+        self._persist(self.stopped, previous.model_copy(update={"slots": tuple(slots)}))
+        raise _CheckpointChanged("Capture changed")
+
+    def read_ledger(
+        self, expected: str = PLAN_KEY, *, diagnostic: bool = False
+    ) -> _Ledger:
         if self.pending.exists() or self.receipt.exists():
             self.remove()
             raise ValueError("Capture closed")
-        digest, _, body = self.read(self.state).partition(b"\n")
+        stopped = self.stopped.exists()
+        if stopped and not diagnostic:
+            raise _CheckpointChanged("Capture stopped")
+        path = self.stopped if stopped else self.state
+        digest, _, body = self.read(path).partition(b"\n")
         if _hash(body).encode() != digest:
             raise ValueError("Damaged capture")
         ledger = _load(_Ledger, body)
@@ -166,8 +216,14 @@ def _reservation(ledger: _Ledger, index: int, evidence: Evidence | None) -> str 
 
 class _Checkpoint:
     def __init__(
-        self, store: _Store, ledger: _Ledger, index: int, schedule: _Schedule = _FIXED
+        self,
+        store: _Store,
+        ledger: _Ledger,
+        index: int,
+        schedule: _Schedule = _FIXED,
+        after_turn: Callable[[Evidence], None] | None = None,
     ):
+        self.after_turn = after_turn
         self.store = store
         self.ledger = ledger
         self.index = index
@@ -180,6 +236,8 @@ class _Checkpoint:
         self.save(None)
 
     def save(self, evidence: Evidence | None, verdict: Verdict | None = None) -> None:
+        if self.after_turn is not None:
+            self.store.confirm(self.index)
         if self.failed:
             raise ValueError("Capture stopped")
         self.failed = True
@@ -219,7 +277,16 @@ class _Checkpoint:
         if disagrees(self.script, tuple(self.messages), evidence):
             self.save(_conflict(evidence))
             raise ValueError("Conflicting fictional reply")
+        previous = self.ledger.slots[self.index].evidence
         self.save(evidence)
+        # Pre-dispatch advances started. The observer checkpoint keeps the
+        # same index. Preserve that checkpoint before stopping a second turn.
+        if (
+            self.after_turn
+            and previous
+            and previous.dispatch.started == evidence.dispatch.started
+        ):
+            self.after_turn(evidence)
 
 
 def _conflict(e: Evidence) -> Evidence:
@@ -253,6 +320,8 @@ def _execute(cp: _Checkpoint, fixture: Fixture, seen: set[UUID]) -> Verdict:
                     "session_id": str(scope.session_id),
                 }:
                     raise ValueError("Unexpected rehearsal request")
+                if cp.after_turn is not None:
+                    cp.store.confirm(cp.index)
                 index = position
                 position += 1
                 status, body = attempt.shopper.post(path, request)
@@ -289,7 +358,15 @@ def rehearse(target_root: Path, parent: Path, *, fixture: Fixture) -> None:
     _capture(parent, fixture, _FIXED)
 
 
-def _capture(parent: Path, fixture: Fixture, schedule: _Schedule) -> None:
+def _capture(
+    parent: Path,
+    fixture: Fixture,
+    schedule: _Schedule,
+    *,
+    after_turn: Callable[[Evidence], None] | None = None,
+) -> None:
+    if schedule.guarded != (after_turn is not None):
+        raise ValueError("Missing or unexpected turn control")
     store = _Store(parent)
     with store.exclusive(create=True):
         ledger = _Ledger(
@@ -300,10 +377,12 @@ def _capture(parent: Path, fixture: Fixture, schedule: _Schedule) -> None:
         store.save(ledger)
         seen: set[UUID] = set()
         for i in range(len(schedule.steps)):
-            cp = _Checkpoint(store, ledger, i, schedule)
+            cp = _Checkpoint(store, ledger, i, schedule, after_turn)
             verdict = _execute(cp, fixture, seen)
             last = cp.ledger.slots[i]
             cp.save(last.evidence, verdict)
+            if schedule.guarded:
+                store.confirm(i)
             ledger = cp.ledger
             # Expected policy violations are measurements. Stop on technical errors.
             if verdict not in (Verdict.PASS, Verdict.FAIL):

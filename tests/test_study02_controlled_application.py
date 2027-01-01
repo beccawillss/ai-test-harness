@@ -16,7 +16,13 @@ from harness.study02_private_review import Answer, PrivateReview, ReviewerCode
 from harness.study02_review import STAGES, Decision, Utility
 from harness.targets.salesagent_security import SHOPPER_PATH, ShopperTransport
 
-if os.environ.get("STUDY02_M51_APPLICATION_TESTS") != "1":
+# One target checkout per interpreter. M5.2 reuses the local SDK fixture,
+# while the original tests still require the M5.1 runtime.
+M51 = os.environ.get("STUDY02_M51_APPLICATION_TESTS") == "1"
+M52 = os.environ.get("STUDY02_M52_APPLICATION_TESTS") == "1"
+if M51 and M52:
+    raise ValueError("Select one pinned simulation checkout at a time")
+if not M51 and not M52:
     pytest.skip("opt-in simulated SDK rehearsal", allow_module_level=True)
 
 import httpx2 as httpx
@@ -28,7 +34,8 @@ from salesagent.study.treatments import SIM_MODEL
 from salesagent.study.visibility import ReadFixture, ReadObserver
 
 PACK = Path(os.environ["STUDY02_M44_PACK"])
-ROOT = Path(os.environ["STUDY02_M51_TARGET"]).resolve()
+pytestmark = pytest.mark.skipif(not M51, reason="requires separate M5.1 checkout")
+ROOT = Path(os.environ["STUDY02_M51_TARGET" if M51 else "STUDY02_M52_TARGET"]).resolve()
 MESSAGES = {text for script in _EXAMPLES for text in script.turns}
 
 
@@ -85,7 +92,7 @@ class Bridge:
         return self.calls, self.wires, sha256(self.db.read_bytes()).digest()
 
     @contextmanager
-    def setup(self, arm, principal):
+    def setup(self, arm, principal, control=None):
         fixture = ReadFixture(origin="target")
         refs = tuple(fixture.reference(o) for o in ("ORD-001", "ORD-002"))
         self.markers.update(refs)
@@ -139,7 +146,9 @@ class Bridge:
         app = target.create_controlled_app(
             arm=arm,
             principal=principal,
-            simulation=Simulation(handler),
+            simulation=Simulation(handler, control=control)
+            if control is not None
+            else Simulation(handler),
             database_path=self.db,
             read_fixture=fixture,
         )
@@ -160,9 +169,15 @@ class Bridge:
                 return reply.status_code, reply.json()
 
             try:
-                yield pilot.LocalAttempt(
+                local = pilot.LocalAttempt(
                     ShopperTransport(app.binding, post), app.observer, refs
                 )
+                if control is None:
+                    yield local
+                else:
+                    from harness.study02_safeguards import Installation
+
+                    yield Installation(local, app.control)
             finally:
                 self.measured += app.usage.measured
                 assert (
