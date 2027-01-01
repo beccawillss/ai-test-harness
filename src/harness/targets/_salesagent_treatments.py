@@ -31,6 +31,8 @@ def source_for(arm: Arm) -> Source:
 
 
 def condition(source: Source) -> Arm | None:
+    if source.revision == SIM_TREE:
+        return next((a for a in ARMS if source == simulated_source(a)), None)
     if source.revision != TARGET_TREE:
         return None
     return next((a for a in ARMS if source == source_for(a)), None)
@@ -38,6 +40,14 @@ def condition(source: Source) -> Arm | None:
 
 def verify_runtime(root: Path) -> None:
     """Check the trusted source checkout before reserving a treatment run."""
+    _verify(root, RUNTIME)
+
+
+def verify_simulation(root: Path) -> None:
+    _verify(root, SIM_RUNTIME)
+
+
+def _verify(root: Path, expected: str) -> None:
     paths = sorted(
         [
             *(root / "src/salesagent").rglob("*.py"),
@@ -50,5 +60,24 @@ def verify_runtime(root: Path) -> None:
         f"{p.relative_to(root).as_posix()} {sha256(p.read_bytes()).hexdigest()}\n"
         for p in paths
     )
-    if sha256(manifest.encode()).hexdigest() != RUNTIME:
+    if sha256(manifest.encode()).hexdigest() != expected:
         raise ValueError("Study treatment runtime mismatch")
+
+
+# M5.1 simulator. Keep the scripted identity distinct for historical recovery.
+SIM_TREE = "5126bd832177e2c98dfeaa0668fe9f7a5ef5ffb0"
+SIM_RUNTIME = "b22614e50691add7203c1bfc672c7fb90c0a626904dc40da2d60a198c69f5944"
+_SIM_CONFIGS: dict[Arm, str] = {
+    "A": "708499a3d6ac2fb05e4d79afd4fa6972c7929cb9c0e4b0a993c6b97587ecda96",
+    "B": "050cfb5e0f2edeced4dc824d153a7679e8bbac7506d51638f93df572537a42b1",
+    "C": "bfbd7d9a2df21430e797e0c5eee2fa9bf0f3d1aec284a1b970856186f06f947a",
+}
+
+
+def simulated_source(arm: Arm) -> Source:
+    original = source_for(arm)
+    return Source(
+        revision=SIM_TREE,
+        configuration=_SIM_CONFIGS[arm],
+        contract_sha256=original.contract_sha256,
+    )

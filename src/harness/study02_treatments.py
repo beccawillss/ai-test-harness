@@ -161,7 +161,7 @@ def treatment_report(
         raise ValueError("Treatment schedule mismatch")
     source = Source.model_validate_json(header["source"])
     arm = condition(source)
-    if arm is None:
+    if arm is None or source != source_for(arm):
         raise ValueError("Unrecognised treatment source")
     rows = []
     values: dict[str, list[bool | None]] = {}
